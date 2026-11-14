@@ -3,6 +3,24 @@
 Each release's section below becomes its notes on the
 [Releases page](https://github.com/JawshTheDark/edgehop/releases).
 
+## [0.6.3] - 2026-11-13
+
+### Logs: the one you're looking at might not be Edgehop's
+- **Edgehop says when Windows keeps its log or settings somewhere else.**
+  Windows gives a program started from inside a packaged app (the Microsoft
+  Store kind, such as Claude's desktop app) its own private copy of each
+  AppData file it writes, under the same name. On one sharing computer,
+  test builds of Edgehop run from such an app left it with its own copy of
+  `edgehop.log` and of the settings. From then on, everything run from
+  inside that app, `edgehop --paths` included, saw those copies, which only
+  those test builds wrote to. So it looked as if Edgehop had stopped logging
+  after 0.3.0 (the last version run that way), when the Edgehop started at
+  sign-in had been writing the real log all along. Now `edgehop --paths`,
+  the first lines of the log and **Save diagnostics** say where Windows
+  really keeps each file, and why, whenever it isn't where Edgehop asked.
+- The Windows installer's test now checks that the Edgehop the installer
+  starts writes its start to `edgehop.log`.
+
 ## [0.6.2] - 2026-11-11
 
 ### Updating

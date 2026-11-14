@@ -46,6 +46,10 @@ fn summary(app: &AppState) -> String {
     s.push_str(&format!("OS: {} {}\n", std::env::consts::OS, std::env::consts::ARCH));
     s.push_str(&format!("System: {}\n", crate::platform::environment()));
     s.push_str(&format!("Log level: {}\n", crate::state::log_level_name()));
+    s.push_str(&format!("Log file: {}\n", crate::state::log_path().display()));
+    for (_, note) in crate::platform::redirect_notes() {
+        s.push_str(&format!("Note: {note}\n"));
+    }
     s.push_str(&format!("Status: {}\n", lk(&app.status)));
     s.push_str(&format!("Mouse on: {}\n", lk(&app.active_screen)));
     for c in lk(&app.connected).iter() {

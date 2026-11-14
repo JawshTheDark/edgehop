@@ -785,3 +785,183 @@ fn local_datetime_parts() -> (u32, u32, u32, u32, u32, u32, u32) {
         )
     }
 }
+
+// ---------------------------------------------------------------------------
+// Files Windows keeps somewhere else.
+// ---------------------------------------------------------------------------
+
+/// Where `path` really is on disk, when that isn't `path`: see [`redirected`].
+pub fn where_really(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let file = std::fs::File::open(path).ok()?;
+    redirected(path, &file)
+}
+
+/// Where Windows really keeps `file` (opened as `asked`), when that isn't
+/// `asked`. A program started from inside a packaged app (the Microsoft Store
+/// kind, Claude's desktop app for one) gets its own copy of every AppData
+/// file it writes, in that app's folder, under the same name. A copy of
+/// Edgehop started there reads and writes those copies, and they quietly
+/// fall behind the real ones that the Edgehop started at sign-in uses.
+pub fn redirected(asked: &std::path::Path, file: &std::fs::File) -> Option<std::path::PathBuf> {
+    let real = real_path(file)?;
+    (!same_path(&asked.to_string_lossy(), &real.to_string_lossy())).then_some(real)
+}
+
+/// The name Windows has for an open file, after links, junctions and any
+/// redirection.
+#[cfg(windows)]
+fn real_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(file: crate::win32::HANDLE, path: *mut u16, len: u32, flags: u32) -> u32;
+    }
+    let mut buf = vec![0u16; 512];
+    loop {
+        // Flags 0: the full name, with a drive letter.
+        let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle() as _, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            return Some(without_verbatim(&String::from_utf16_lossy(&buf)).into());
+        }
+        buf.resize(n, 0); // too short: n is the length needed
+    }
+}
+
+#[cfg(not(windows))]
+fn real_path(_file: &std::fs::File) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// `\\?\C:\x` -> `C:\x`, `\\?\UNC\server\share` -> `\\server\share`.
+fn without_verbatim(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        name.strip_prefix(r"\\?\").unwrap_or(name).to_string()
+    }
+}
+
+/// The same file name, the way Windows compares them (any letter case,
+/// either slash).
+fn same_path(a: &str, b: &str) -> bool {
+    let norm = |p: &str| without_verbatim(&p.replace('/', "\\")).trim_end_matches('\\').to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// The packaged app whose folder `real` is in: "...\Packages\<app>\LocalCache\...".
+fn package_of(real: &std::path::Path) -> Option<String> {
+    let real = real.to_string_lossy();
+    let parts: Vec<&str> = real.split(['\\', '/']).collect();
+    parts
+        .windows(3)
+        .find(|w| w[0].eq_ignore_ascii_case("Packages") && w[2].eq_ignore_ascii_case("LocalCache"))
+        .map(|w| w[1].to_string())
+}
+
+/// Edgehop's own files that Windows keeps somewhere else for this copy:
+/// (whether it's a packaged app's copy, a line saying so).
+pub fn redirect_notes() -> Vec<(bool, String)> {
+    [("log", crate::state::log_path()), ("settings file", crate::config::Config::path())]
+        .into_iter()
+        .filter_map(|(what, path)| {
+            let real = where_really(&path)?;
+            Some((package_of(&real).is_some(), redirect_note(what, &path, &real)))
+        })
+        .collect()
+}
+
+/// One line about a file (`what`: "log", "settings file") that Windows keeps
+/// at `real` for this copy of Edgehop instead of at `asked`.
+pub fn redirect_note(what: &str, asked: &std::path::Path, real: &std::path::Path) -> String {
+    match package_of(real) {
+        Some(package) => format!(
+            "this copy of Edgehop has its own {what}, {}: it was started from inside the app {} ({package}), and Windows \
+             gives programs started there their own copy of AppData files. Edgehop started from the Start menu or at \
+             sign-in uses {}, which this copy can't see",
+            real.display(),
+            package.split('_').next().unwrap_or(&package),
+            asked.display()
+        ),
+        None => format!("the {what} {} is really {}", asked.display(), real.display()),
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+    use std::path::Path;
+
+    const PACKAGED: &str =
+        r"C:\Users\me\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Local\edgehop\cache\edgehop.log";
+
+    #[test]
+    fn verbatim_prefixes_are_dropped() {
+        assert_eq!(without_verbatim(r"\\?\C:\Users\me\x.log"), r"C:\Users\me\x.log");
+        assert_eq!(without_verbatim(r"\\?\UNC\server\share\x.log"), r"\\server\share\x.log");
+        assert_eq!(without_verbatim(r"C:\x.log"), r"C:\x.log");
+    }
+
+    #[test]
+    fn paths_compare_as_windows_does() {
+        assert!(same_path(r"C:\Users\Me\AppData\Local\edgehop\cache\edgehop.log", r"\\?\c:\users\me\appdata\local\EDGEHOP\cache\edgehop.log"));
+        assert!(same_path(r"C:/Users/me/x.log", r"C:\Users\me\x.log"));
+        assert!(!same_path(r"C:\Users\me\AppData\Local\edgehop\cache\edgehop.log", PACKAGED));
+    }
+
+    #[test]
+    fn a_packaged_apps_copy_is_named() {
+        assert_eq!(package_of(Path::new(PACKAGED)).as_deref(), Some("Claude_pzs8sxrjxfjjc"));
+        assert_eq!(package_of(Path::new(r"C:\Users\me\AppData\Local\edgehop\cache\edgehop.log")), None);
+        // A folder that only happens to be called Packages.
+        assert_eq!(package_of(Path::new(r"D:\Packages\edgehop\edgehop.log")), None);
+        let note = redirect_note("log", Path::new(r"C:\Users\me\AppData\Local\edgehop\cache\edgehop.log"), Path::new(PACKAGED));
+        assert!(note.contains(PACKAGED) && note.contains(r"C:\Users\me\AppData\Local\edgehop\cache\edgehop.log"), "{note}");
+        assert!(note.contains("inside the app Claude (Claude_pzs8sxrjxfjjc)"), "{note}");
+    }
+
+    /// The temporary folder by its full name (it can be set with short
+    /// names, "RUNNER~1", which aren't what's meant here).
+    fn temp() -> std::path::PathBuf {
+        let t = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        without_verbatim(&t.to_string_lossy()).into()
+    }
+
+    #[test]
+    fn an_ordinary_file_is_where_it_was_opened() {
+        let dir = temp().join(format!("edgehop-redirect-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plain.log");
+        std::fs::write(&path, "x").unwrap();
+        assert_eq!(where_really(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file reached through a junction is really somewhere else: the same
+    /// thing Windows does to a packaged app's AppData, without the app.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_somewhere_else_is_found() {
+        let dir = temp().join(format!("edgehop-junction-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("real");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("edgehop.log"), "x").unwrap();
+        let link = dir.join("seen");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(made, "couldn't make a junction for the test");
+        let real = where_really(&link.join("edgehop.log")).expect("seen through the junction, it's somewhere else");
+        assert!(same_path(&real.to_string_lossy(), &target.join("edgehop.log").to_string_lossy()), "{}", real.display());
+        assert_eq!(where_really(&target.join("edgehop.log")), None);
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
