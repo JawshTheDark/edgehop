@@ -3020,9 +3020,10 @@ mod tests {
                     },
                     m => m,
                 };
-                let done = matches!(m, ToClient::Leave);
                 got.push(m);
-                if done {
+                // Leave is small and may overtake the picture: wait for both.
+                let has = |f: fn(&ToClient) -> bool| got.iter().any(f);
+                if has(|m| matches!(m, ToClient::Leave)) && has(|m| matches!(m, ToClient::ClipboardImage { .. })) {
                     return got;
                 }
             }
@@ -3056,9 +3057,8 @@ mod tests {
             });
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(worst < Duration::from_millis(60), "switching was held up for {worst:?}");
-        // Leave is small: without this it would overtake the picture too.
-        thread::sleep(Duration::from_millis(1500));
+        // Generous, for a busy test machine: the freeze this is about took seconds.
+        assert!(worst < Duration::from_millis(250), "switching was held up for {worst:?}");
         core.send("surface", ToClient::Leave);
         let got = client.join().unwrap();
         let keys = got.iter().filter(|m| matches!(m, ToClient::Key { .. })).count();
