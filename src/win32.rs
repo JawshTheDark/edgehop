@@ -416,6 +416,15 @@ fn open_clipboard() -> bool {
     false
 }
 
+/// Can the clipboard be opened, or is another program holding on to it?
+pub fn clipboard_is_free() -> bool {
+    let free = open_clipboard();
+    if free {
+        unsafe { CloseClipboard() };
+    }
+    free
+}
+
 /// Files currently on the clipboard (what Explorer's Copy puts there).
 pub fn clipboard_files() -> Option<Vec<std::path::PathBuf>> {
     if !open_clipboard() {

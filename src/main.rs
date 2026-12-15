@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod autostart;
+mod clip_worker;
 mod clipboard;
 mod client;
 mod config;
@@ -25,6 +26,7 @@ mod mac_files;
 #[cfg(target_os = "linux")]
 mod login_screen;
 mod net;
+mod outgoing;
 mod platform;
 mod proto;
 mod recovery;

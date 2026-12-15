@@ -1,6 +1,9 @@
 //! Clipboard access: text, and file lists for dragging files across screens.
-//! On Wayland we shell out to wl-clipboard (KDE and wlroots support it from the
-//! background); elsewhere text goes through arboard.
+//! On Wayland we speak the desktop's own protocol for clipboard tools
+//! (data-control). Never through wl-paste and wl-copy where that works: up to
+//! 2.2 they don't know the version KDE has had since Plasma 6.5, and open an
+//! invisible window that takes the keyboard focus instead, at each use, just
+//! as someone starts typing. Elsewhere text goes through arboard.
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -31,18 +34,13 @@ fn on_path(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(target_os = "linux")]
-fn wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some() && on_path("wl-paste")
-}
-
 pub fn get() -> Option<String> {
     let start = Instant::now();
     #[cfg(target_os = "linux")]
-    if wayland() {
-        let t = linux::capture("wl-paste", &["--no-newline", "--type", "text"]).and_then(|b| String::from_utf8(b).ok());
+    if linux::wayland() {
+        let t = linux::read(linux::Kind::Text, MAX_LEN).and_then(|b| String::from_utf8(b).ok());
         log::debug!(
-            "read text via wl-paste: {} ({} ms)",
+            "read text: {} ({} ms)",
             t.as_ref().map_or("none".to_string(), |t| format!("{} chars", t.chars().count())),
             start.elapsed().as_millis()
         );
@@ -64,24 +62,30 @@ pub fn get() -> Option<String> {
     }
 }
 
-pub fn set(text: &str) {
+/// Copy text. False if it isn't on the clipboard now.
+pub fn set(text: &str) -> bool {
     if text.len() > MAX_LEN {
         log::warn!("not setting {} chars of text: over the {} limit", text.len(), crate::files::human(MAX_LEN as u64));
-        return;
+        return false;
     }
     log::debug!("setting clipboard text ({} chars)", text.chars().count());
     #[cfg(target_os = "linux")]
-    if wayland() {
-        linux::feed("wl-copy", &[], text.as_bytes());
-        return;
+    if linux::wayland() {
+        return linux::write(linux::Kind::Text, text.as_bytes());
     }
-    if let Some(Err(e)) = with_board(|b| b.set_text(text.to_string())) {
-        // Clipboard owner may have gone stale; retry with a fresh handle.
-        log::debug!("setting text failed ({e}); retrying with a fresh clipboard handle");
-        BOARD.with(|b| *b.borrow_mut() = None);
-        if let Some(Err(e)) = with_board(|b| b.set_text(text.to_string())) {
+    if let Some(Ok(())) = with_board(|b| b.set_text(text.to_string())) {
+        return true;
+    }
+    // Clipboard owner may have gone stale; retry with a fresh handle.
+    log::debug!("setting text failed; retrying with a fresh clipboard handle");
+    BOARD.with(|b| *b.borrow_mut() = None);
+    match with_board(|b| b.set_text(text.to_string())) {
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
             log::warn!("couldn't set clipboard text: {e}");
+            false
         }
+        None => false,
     }
 }
 
@@ -92,13 +96,13 @@ pub fn set(text: &str) {
 /// The clipboard image as PNG bytes, if the clipboard holds an image.
 pub fn get_image_png() -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
-    if wayland() {
-        let types = linux::capture("wl-paste", &["--list-types"])?;
-        if !String::from_utf8_lossy(&types).lines().any(|l| l.trim() == "image/png") {
+    if linux::wayland() {
+        let png = linux::read(linux::Kind::Png, MAX_IMAGE)?;
+        if png.len() >= MAX_IMAGE {
+            log::warn!("the copied image is over the {} limit; not sharing it", crate::files::human(MAX_IMAGE as u64));
             return None;
         }
-        let png = linux::capture_max("wl-paste", &["--type", "image/png"], MAX_IMAGE)?;
-        return (!png.is_empty() && png.len() < MAX_IMAGE).then_some(png);
+        return (!png.is_empty()).then_some(png);
     }
     let start = Instant::now();
     let img = match with_board(|b| b.get_image()) {
@@ -124,22 +128,23 @@ pub fn get_image_png() -> Option<Vec<u8>> {
     Some(png)
 }
 
-pub fn set_image_png(png: &[u8]) {
+/// Copy an image. False if it isn't on the clipboard now.
+pub fn set_image_png(png: &[u8]) -> bool {
     log::debug!("setting clipboard image (PNG {})", crate::files::human(png.len() as u64));
     #[cfg(target_os = "linux")]
-    if wayland() {
-        linux::feed("wl-copy", &["--type", "image/png"], png);
-        return;
+    if linux::wayland() {
+        return linux::write(linux::Kind::Png, png);
     }
     let Some((w, h, rgba)) = decode_png(png) else {
         log::warn!("received image isn't a readable PNG");
-        return;
+        return false;
     };
     let img = arboard::ImageData { width: w as usize, height: h as usize, bytes: rgba.into() };
-    if with_board(|b| b.set_image(img.clone())).map(|r| r.is_err()).unwrap_or(true) {
-        BOARD.with(|b| *b.borrow_mut() = None);
-        let _ = with_board(|b| b.set_image(img));
+    if matches!(with_board(|b| b.set_image(img.clone())), Some(Ok(()))) {
+        return true;
     }
+    BOARD.with(|b| *b.borrow_mut() = None);
+    matches!(with_board(|b| b.set_image(img)), Some(Ok(())))
 }
 
 #[allow(dead_code)]
@@ -256,6 +261,9 @@ pub struct Probe {
     saved_files: Option<Vec<PathBuf>>,
     /// A copied picture (PNG), when there were neither files nor text.
     saved_image: Option<Vec<u8>>,
+    /// Our marker is on the clipboard: what replaces it is new.
+    #[cfg(not(windows))]
+    marked: bool,
 }
 
 #[cfg(not(windows))]
@@ -278,19 +286,23 @@ impl Probe {
         {
             // No change counter on Linux: park a marker so stale files aren't mistaken for new ones.
             let saved_text = saved_text.filter(|t| t != SENTINEL);
-            set(SENTINEL);
-            Probe { saved_text, saved_files, saved_image }
+            let marked = set(SENTINEL);
+            Probe { saved_text, saved_files, saved_image, marked }
         }
     }
 
     /// Wait (up to ~1 s) for the Copy to land; returns the files if it copied files.
     pub fn files(&self) -> Option<Vec<PathBuf>> {
+        #[cfg(not(windows))]
+        if !self.marked {
+            return None; // files copied earlier would pass for the dragged ones
+        }
         for _ in 0..25 {
             std::thread::sleep(std::time::Duration::from_millis(40));
             #[cfg(windows)]
             let changed = unsafe { crate::win32::GetClipboardSequenceNumber() } != self.seq;
             #[cfg(not(windows))]
-            let changed = get().as_deref() != Some(SENTINEL);
+            let changed = get().as_deref().map(str::trim) != Some(SENTINEL);
             if changed {
                 // Give the file manager a moment to finish publishing every format.
                 std::thread::sleep(std::time::Duration::from_millis(60));
@@ -311,6 +323,10 @@ impl Probe {
         } else {
             // It was empty: not our marker, and not the files our Copy put
             // there (they'd be offered to the other computer as "copied").
+            #[cfg(target_os = "linux")]
+            if linux::clear() {
+                return;
+            }
             set("");
         }
     }
@@ -322,14 +338,167 @@ mod linux {
     use super::*;
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Kind {
+        Text,
+        Png,
+        Files,
+    }
+
+    /// How this Wayland desktop lets a background program at the clipboard.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Way {
+        /// Its data-control protocol: no window, no focus.
+        Native,
+        /// It has none (GNOME): wl-paste and wl-copy, focus and all.
+        Tools,
+        No,
+    }
+
+    fn way() -> Way {
+        use wl_clipboard_rs::paste::{get_mime_types, ClipboardType, Error, Seat};
+        static WAY: Mutex<Option<Way>> = Mutex::new(None);
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return Way::No;
+        }
+        let mut known = WAY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = *known {
+            return w;
+        }
+        let tools = || if on_path("wl-paste") { Way::Tools } else { Way::No };
+        let w = match in_time("look at the clipboard", || get_mime_types(ClipboardType::Regular, Seat::Unspecified)) {
+            Some(Ok(_)) | Some(Err(Error::ClipboardEmpty | Error::NoSeats | Error::NoMimeType)) => Way::Native,
+            Some(Err(Error::MissingProtocol { .. })) => tools(),
+            // Nothing to conclude from a desktop that's starting or stopping.
+            Some(Err(e)) => {
+                log::debug!("clipboard: {e}");
+                return tools();
+            }
+            None => return tools(),
+        };
+        log::info!(
+            "clipboard: {}",
+            match w {
+                Way::Native => "directly, through the desktop's clipboard protocol",
+                Way::Tools => "through wl-clipboard (this desktop has no protocol for it)",
+                Way::No => "through X11",
+            }
+        );
+        *known = Some(w);
+        w
+    }
+
+    pub fn wayland() -> bool {
+        way() != Way::No
+    }
+
+    /// Programs can take forever to hand over what they copied: wait this
+    /// long, then leave that thread to its fate (and don't collect many).
+    fn in_time<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        static WAITING: AtomicUsize = AtomicUsize::new(0);
+        if WAITING.load(Ordering::Relaxed) >= 8 {
+            log::warn!("couldn't {what}: too many earlier tries are still waiting");
+            return None;
+        }
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            WAITING.fetch_sub(1, Ordering::Relaxed);
+            if let Ok(r) = r {
+                let _ = tx.send(r);
+            }
+        });
+        let r = rx.recv_timeout(Duration::from_millis(1500));
+        if r.is_err() {
+            log::warn!("couldn't {what} within 1.5 s; gave up");
+        }
+        r.ok()
+    }
+
+    /// What's on the clipboard, as this kind of thing (at most `max` bytes).
+    pub fn read(kind: Kind, max: usize) -> Option<Vec<u8>> {
+        use wl_clipboard_rs::paste::{get_contents, ClipboardType, Error, MimeType, Seat};
+        if way() == Way::Tools {
+            return match kind {
+                Kind::Text => capture_max("wl-paste", &["--no-newline", "--type", "text"], max),
+                Kind::Files => capture_max("wl-paste", &["--no-newline", "--type", "text/uri-list"], max),
+                Kind::Png => {
+                    let types = capture("wl-paste", &["--list-types"])?;
+                    String::from_utf8_lossy(&types).lines().any(|l| l.trim() == "image/png").then_some(())?;
+                    capture_max("wl-paste", &["--type", "image/png"], max)
+                }
+            };
+        }
+        let r = in_time("read the clipboard", move || {
+            let mime = match kind {
+                Kind::Text => MimeType::Text,
+                Kind::Png => MimeType::Specific("image/png"),
+                Kind::Files => MimeType::Specific("text/uri-list"),
+            };
+            let (pipe, _) = get_contents(ClipboardType::Regular, Seat::Unspecified, mime)?;
+            let mut data = Vec::new();
+            let _ = pipe.take(max as u64).read_to_end(&mut data);
+            Ok::<_, Error>(data)
+        })?;
+        match r {
+            Ok(data) => Some(data),
+            Err(Error::ClipboardEmpty | Error::NoMimeType) => None, // nothing of that kind
+            Err(e) => {
+                log::warn!("couldn't read the clipboard: {e}");
+                None
+            }
+        }
+    }
+
+    /// Put this on the clipboard; we keep handing it out until something else
+    /// is copied.
+    pub fn write(kind: Kind, data: &[u8]) -> bool {
+        use wl_clipboard_rs::copy::{MimeSource, MimeType, Options, Source};
+        if way() == Way::Tools {
+            return match kind {
+                Kind::Text => feed("wl-copy", &[], data),
+                Kind::Png => feed("wl-copy", &["--type", "image/png"], data),
+                Kind::Files => feed("wl-copy", &["--type", "text/uri-list"], data),
+            };
+        }
+        let bytes = |d: &[u8]| Source::Bytes(d.to_vec().into_boxed_slice());
+        let as_type = |t: &str, d: &[u8]| MimeSource { source: bytes(d), mime_type: MimeType::Specific(t.into()) };
+        let sources = match kind {
+            Kind::Text => vec![MimeSource { source: bytes(data), mime_type: MimeType::Text }],
+            Kind::Png => vec![as_type("image/png", data)],
+            // The second is what GNOME's and some other file managers look for.
+            Kind::Files => {
+                let list = String::from_utf8_lossy(data);
+                let gnome = format!("copy\n{}", list.lines().collect::<Vec<_>>().join("\n"));
+                vec![as_type("text/uri-list", data), as_type("x-special/gnome-copied-files", gnome.as_bytes())]
+            }
+        };
+        match in_time("set the clipboard", move || Options::new().copy_multi(sources)) {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                log::warn!("couldn't set the clipboard: {e}");
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn clear() -> bool {
+        use wl_clipboard_rs::copy::{clear, ClipboardType, Seat};
+        way() == Way::Native && matches!(in_time("clear the clipboard", || clear(ClipboardType::Regular, Seat::All)), Some(Ok(())))
+    }
+
     /// Run a command and capture stdout (read concurrently so big output can't stall it).
-    pub fn capture(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
+    fn capture(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
         capture_max(cmd, args, MAX_LEN)
     }
 
-    pub fn capture_max(cmd: &str, args: &[&str], max: usize) -> Option<Vec<u8>> {
+    fn capture_max(cmd: &str, args: &[&str], max: usize) -> Option<Vec<u8>> {
         let mut child = Command::new(cmd).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
         let mut out = child.stdout.take()?;
         let reader = std::thread::spawn(move || {
@@ -360,36 +529,36 @@ mod linux {
         ok.then_some(buf)
     }
 
-    pub fn feed(cmd: &str, args: &[&str], data: &[u8]) {
+    fn feed(cmd: &str, args: &[&str], data: &[u8]) -> bool {
         let child = Command::new(cmd).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-        if let Err(e) = &child {
-            log::warn!("couldn't run {cmd}: {e} (is it installed?)");
-        }
-        if let Ok(mut child) = child {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(data);
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("couldn't run {cmd}: {e} (is it installed?)");
+                return false;
             }
-            // wl-copy normally hands the data to a background copy of itself and
-            // exits at once. If it can't take the clipboard (e.g. the screen is
-            // locked) it waits forever — never let that block us.
-            let start = Instant::now();
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        if status.success() {
-                            log::debug!("{cmd} {args:?}: {} in {} ms", crate::files::human(data.len() as u64), start.elapsed().as_millis());
-                        } else {
-                            log::warn!("{cmd} {args:?} exited with {status}");
-                        }
-                        return;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data);
+        }
+        // wl-copy normally hands the data to a background copy of itself and
+        // exits at once. If it can't take the clipboard (e.g. the screen is
+        // locked) it waits forever — never let that block us.
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        log::warn!("{cmd} {args:?} exited with {status}");
                     }
-                    Ok(None) if start.elapsed() < Duration::from_secs(2) => std::thread::sleep(Duration::from_millis(10)),
-                    _ => {
-                        log::warn!("{cmd} didn't finish in 2 s (screen locked?); clipboard not updated");
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return;
-                    }
+                    return status.success();
+                }
+                Ok(None) if start.elapsed() < Duration::from_secs(2) => std::thread::sleep(Duration::from_millis(10)),
+                _ => {
+                    log::warn!("{cmd} didn't finish in 2 s (screen locked?); clipboard not updated");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
                 }
             }
         }
@@ -431,7 +600,7 @@ mod linux {
 
     pub fn get_files() -> Option<Vec<PathBuf>> {
         let raw = if wayland() {
-            capture("wl-paste", &["--no-newline", "--type", "text/uri-list"])?
+            read(Kind::Files, MAX_LEN)?
         } else if on_path("xclip") {
             capture("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-o"])?
         } else {
@@ -450,11 +619,14 @@ mod linux {
 
     pub fn set_files(paths: &[PathBuf]) -> Option<String> {
         let list: String = paths.iter().map(|p| uri_encode(p) + "\r\n").collect();
-        if wayland() {
-            feed("wl-copy", &["--type", "text/uri-list"], list.as_bytes());
+        let done = if wayland() {
+            write(Kind::Files, list.as_bytes())
         } else if on_path("xclip") {
-            feed("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-i"], list.as_bytes());
+            feed("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-i"], list.as_bytes())
         } else {
+            false
+        };
+        if !done {
             return None;
         }
         Some(list)
@@ -469,6 +641,30 @@ mod linux {
             let u = uri_encode(&p);
             assert!(u.starts_with("file:///home/j/My%20Files/"));
             assert_eq!(uri_decode(&u).unwrap(), p);
+        }
+
+        /// On a real Wayland desktop: everything we share, there and back.
+        /// `cargo test wayland_clipboard -- --ignored` (replaces what's copied).
+        #[test]
+        #[ignore]
+        fn wayland_clipboard_round_trip() {
+            assert!(way() == Way::Native, "this desktop should be spoken to directly");
+            for n in 0..10 {
+                let text = format!("round {n}: naïve 日本語");
+                assert!(super::super::set(&text));
+                assert_eq!(super::super::get().as_deref(), Some(text.as_str()));
+                assert!(get_files().is_none() && super::super::get_image_png().is_none());
+            }
+            let png = crate::icon::png(64);
+            assert!(super::super::set_image_png(&png));
+            assert_eq!(super::super::get_image_png().as_deref(), Some(&png[..]));
+            assert!(super::super::get().is_none(), "an image isn't text");
+            let file = std::env::temp_dir().join("edgehop clipboard test.txt");
+            std::fs::write(&file, "x").unwrap();
+            assert!(set_files(&[file.clone()]).is_some());
+            assert_eq!(get_files(), Some(vec![file]));
+            assert!(clear());
+            assert!(super::super::get().is_none());
         }
     }
 }

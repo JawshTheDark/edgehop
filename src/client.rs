@@ -1,5 +1,7 @@
 //! Client: connects to the server and replays keyboard/mouse events locally.
+use crate::clip_worker::{self, Job};
 use crate::files;
+use crate::outgoing;
 use crate::transfer::{self, Manifest};
 use crate::recovery::now_ms;
 use crate::inject::{self, Injector};
@@ -10,9 +12,9 @@ use std::collections::HashSet;
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct ClientEngine {
     /// The client thread has finished (held keys released, "away" undone).
@@ -34,9 +36,10 @@ pub static INPUT_ONLY: AtomicBool = AtomicBool::new(false);
 pub static ACCEPT_PAIRING: AtomicBool = AtomicBool::new(false);
 
 struct Liveness {
-    /// `recovery::now_ms()` when the loop last handled a message.
+    /// `recovery::now_ms()` when the loop last came round (it does several
+    /// times a second, whether or not the server says anything).
     progress: AtomicU64,
-    /// Paired and receiving pings (so silence means something is stuck).
+    /// Paired and receiving pings.
     connected: AtomicBool,
 }
 
@@ -78,8 +81,7 @@ impl ClientEngine {
     }
 }
 
-/// The server pings every second. If the connection loop stops handling
-/// messages, first clear stuck helper processes and force a reconnect; if it
+/// If the connection loop itself stops coming round, first clear stuck helper processes and force a reconnect; if it
 /// is still stuck after that, restart edgehop.
 fn watchdog(stop: Arc<AtomicBool>, current: Arc<Mutex<Option<TcpStream>>>, live: Arc<Liveness>) {
     let mut nudged = false;
@@ -90,7 +92,7 @@ fn watchdog(stop: Arc<AtomicBool>, current: Arc<Mutex<Option<TcpStream>>>, live:
         // Every 5 minutes: proof of life, so a log shows when a link died.
         ticks += 1;
         if ticks % 300 == 0 && live.connected.load(Ordering::Relaxed) {
-            log::info!("still connected; last message from the server {stuck_ms} ms ago");
+            log::info!("still connected");
         }
         if !live.connected.load(Ordering::Relaxed) || stuck_ms < 8000 {
             nudged = false;
@@ -154,6 +156,7 @@ fn run(app: Arc<AppState>, stop: Arc<AtomicBool>, current: Arc<Mutex<Option<TcpS
         inject::set_key_fix(fix);
     }
     let mut said = String::new();
+    let clip = clip_worker::start();
     let mut injector = loop {
         match inject::create() {
             Ok(i) => break i,
@@ -182,7 +185,7 @@ fn run(app: Arc<AppState>, stop: Arc<AtomicBool>, current: Arc<Mutex<Option<TcpS
         }
         // A crash in here must still release what's held, below.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            session(&app, &stop, &current, injector.as_mut(), hooks.as_deref(), &away_tx, &mut held, &live)
+            session(&app, &stop, &current, injector.as_mut(), hooks.as_ref(), &away_tx, &clip, &mut held, &live)
         }))
         .unwrap_or_else(|_| Err(io::Error::other("the connection handler crashed")));
         live.connected.store(false, Ordering::Relaxed);
@@ -223,6 +226,72 @@ fn run(app: Arc<AppState>, stop: Arc<AtomicBool>, current: Arc<Mutex<Option<TcpS
 struct Held {
     keys: HashSet<u16>,
     buttons: HashSet<u8>,
+}
+
+/// The server says something every second. This long without a word, and keys
+/// that are down come up: the release may be stuck behind a Wi-Fi hiccup, and
+/// a held key repeats (one Backspace could eat a page). Windows keeps sending
+/// a key that's really still held, so that one goes down again by itself.
+const LET_GO_AFTER: Duration = Duration::from_millis(2500);
+/// This long without a word, and the connection is gone.
+const GONE_AFTER: Duration = Duration::from_secs(8);
+
+impl Held {
+    /// Take out the keys that repeat. Modifiers stay: they don't, and letting
+    /// go of one halfway would turn a shortcut into text.
+    fn take_repeating(&mut self) -> Vec<u16> {
+        let repeating: Vec<u16> = self.keys.iter().copied().filter(|k| !matches!(k, 29 | 97 | 42 | 54 | 56 | 100 | 125 | 126)).collect();
+        for k in &repeating {
+            self.keys.remove(k);
+        }
+        repeating
+    }
+}
+
+/// What the connection loop waits for.
+enum Event {
+    From(ToClient),
+    Gone(io::Error),
+    /// Press these (a drag is being looked at, off this thread).
+    Keys(Vec<(u16, bool)>),
+}
+
+/// Closes the connection however the loop ends, so its reader ends too.
+struct Closer(TcpStream);
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+/// Reads messages so that the loop never waits on the network.
+fn start_reader(mut rx: net::FrameReceiver, events: mpsc::Sender<Event>) -> io::Result<()> {
+    rx.set_read_timeout(None)?;
+    thread::Builder::new().name("reader".into()).spawn(move || {
+        let mut parts = outgoing::Assembler::default();
+        loop {
+            let e = match rx.recv::<ToClient>() {
+                Ok(ToClient::Part { id, last, data }) => match parts.add(id, last, &data) {
+                    Some(whole) => Event::From(whole),
+                    // Still a sign of life.
+                    None => Event::From(ToClient::Ping),
+                },
+                Ok(m) => Event::From(m),
+                // A message this version doesn't know (a newer Edgehop on the server).
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    log::debug!("the server sent a message this version doesn't understand: {e}");
+                    continue;
+                }
+                Err(e) => Event::Gone(e),
+            };
+            let last = matches!(e, Event::Gone(_));
+            if events.send(e).is_err() || last {
+                break;
+            }
+        }
+    })?;
+    Ok(())
 }
 
 /// Opens extra encrypted connections to the server for file transfers.
@@ -300,8 +369,9 @@ fn session(
     stop: &AtomicBool,
     current: &Mutex<Option<TcpStream>>,
     inj: &mut dyn Injector,
-    hooks: Option<&dyn crate::platform::DesktopHooks>,
+    hooks: Option<&Arc<dyn crate::platform::DesktopHooks>>,
     away_tx: &std::sync::mpsc::Sender<Option<(bool, Option<u8>)>>,
+    clip: &mpsc::Sender<Job>,
     held: &mut Held,
     live: &Liveness,
 ) -> io::Result<Duration> {
@@ -360,8 +430,8 @@ fn session(
     if stop.load(Ordering::Relaxed) {
         return Ok(Duration::ZERO);
     }
-    let net::Handshaked { mut tx, mut rx, remote_key, code } =
-        net::connect_handshake(stream, &cfg.private_key_bytes())?;
+    let closer = Closer(stream.try_clone()?);
+    let net::Handshaked { mut tx, rx, remote_key, code } = net::connect_handshake(stream, &cfg.private_key_bytes())?;
 
     if let Some(t) = &cfg.trusted_server {
         if t.key != remote_key {
@@ -382,7 +452,7 @@ fn session(
     // codes. Until then nothing it sends is acted on: anything on the network
     // can answer a search and claim to be the server.
     let mut confirmed = cfg.trusted_server.is_some();
-    let mut welcomed: Option<String> = None;
+    let mut welcomed: Option<(String, u32)> = None;
     if !confirmed {
         if INPUT_ONLY.load(Ordering::Relaxed) {
             return Err(io::Error::other("not paired with this server (pair in Edgehop first)"));
@@ -413,36 +483,61 @@ fn session(
         version: PROTOCOL_VERSION,
     })?;
 
-    // 3. Pairing (if new) then the event loop. The sender is shared with
-    // background threads that answer drags and stream files.
-    let tx = Arc::new(Mutex::new(tx));
+    // 3. Pairing (if new) then the event loop. Sending and receiving each
+    // have their own thread: neither may ever hold up typing.
+    let (out, queue) = outgoing::queue::<ToServer>();
+    let writer_stream = closer.0.try_clone()?;
+    thread::Builder::new().name("writer".into()).spawn(move || queue.run(tx, writer_stream))?;
+    let (events_tx, events) = mpsc::channel();
+    start_reader(rx, events_tx.clone())?;
     // Pairing waits for people (the server gives up after 3 minutes); a
-    // paired server answers at once.
-    rx.set_read_timeout(Some(Duration::from_secs(if confirmed { 20 } else { 200 })))?;
+    // paired server answers at once, and then speaks every second.
+    let mut patience = Duration::from_secs(if confirmed { 20 } else { 200 });
+    let mut heard = Instant::now();
+    // Keys typed here since the mouse arrived, and whether that ever failed.
+    let (mut typed, mut typing_failed) = (0u32, false);
     // What the last drag off this screen carried: the only files the server
     // may then ask for.
     let grabbed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     #[cfg(target_os = "macos")]
     let mut drag_count = crate::mac_files::drag_change_count();
     let dialer = Dialer { addr, key: cfg.private_key_bytes(), server_key: remote_key.clone() };
-    let Held { keys, buttons } = held;
-    // Shared with the background clipboard threads.
-    let last_clip: Arc<Mutex<Option<Clip>>> = Arc::new(Mutex::new(None));
     let mut server_name = String::from("server");
 
     loop {
-        let mut msg = match rx.recv::<ToClient>() {
-            Ok(m) => m,
-            // A message this version doesn't know (a newer Edgehop on the server).
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                log::debug!("the server sent a message this version doesn't understand: {e}");
+        live.progress.store(now_ms(), Ordering::Relaxed);
+        if stop.load(Ordering::Relaxed) {
+            return Ok(Duration::ZERO);
+        }
+        let mut msg = match events.recv_timeout(Duration::from_millis(250)) {
+            Ok(Event::From(m)) => m,
+            Ok(Event::Gone(e)) => return Err(e),
+            Ok(Event::Keys(keys)) => {
+                for (code, down) in keys {
+                    inj.key(code, down);
+                }
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(_) => {
+                let quiet = heard.elapsed();
+                if quiet > LET_GO_AFTER && live.connected.load(Ordering::Relaxed) {
+                    let keys = held.take_repeating();
+                    if !keys.is_empty() {
+                        log::info!("no word from {server_name} for {:.1} s; letting go of {} held key(s)", quiet.as_secs_f32(), keys.len());
+                    }
+                    for k in keys {
+                        inj.key(k, false);
+                    }
+                }
+                if quiet > patience {
+                    return Err(io::Error::other(format!("no word from {server_name} for {} s", quiet.as_secs())));
+                }
+                continue;
+            }
         };
-        live.progress.store(now_ms(), Ordering::Relaxed);
+        heard = Instant::now();
         if !matches!(msg, ToClient::Ping | ToClient::Move { .. }) {
-            log::trace!("<- {}", crate::proto::brief(&msg));
+            log::trace!("<- {}", msg.brief());
         }
         if !confirmed {
             match *lk(&app.pair_answer) {
@@ -456,16 +551,18 @@ fn session(
             }
             if !confirmed {
                 match msg {
-                    ToClient::Ping => lk(&tx).send(&ToServer::Pong)?,
+                    ToClient::Ping => {
+                        out.send(ToServer::Pong);
+                    },
                     ToClient::PairRejected => {
                         *lk(&app.pairing_code) = None;
                         app.set_status("The server declined pairing", false);
                         return Ok(Duration::from_secs(15));
                     }
-                    ToClient::Welcome { server_name: n } => {
+                    ToClient::Welcome { server_name: n, version } => {
                         app.set_status(format!("{n} approved. Check the code and click Pair on this computer"), false);
                         app.attention();
-                        welcomed = Some(n);
+                        welcomed = Some((n, version));
                     }
                     // Its copy of the code is not to be shown: ours is the one that counts.
                     _ => {}
@@ -473,11 +570,13 @@ fn session(
                 continue;
             }
             // Just confirmed here. If the server already welcomed us, that counts now.
-            if let Some(n) = welcomed.take() {
+            if let Some((n, version)) = welcomed.take() {
                 if matches!(msg, ToClient::Ping) {
-                    lk(&tx).send(&ToServer::Pong)?;
+                    {
+                        out.send(ToServer::Pong);
+                    };
                 }
-                msg = ToClient::Welcome { server_name: n };
+                msg = ToClient::Welcome { server_name: n, version };
             } else if !matches!(msg, ToClient::Welcome { .. } | ToClient::PairRejected | ToClient::Ping) {
                 app.set_status("Waiting for approval on the server", false);
                 continue;
@@ -486,7 +585,7 @@ fn session(
         if INPUT_ONLY.load(Ordering::Relaxed) {
             match msg {
                 ToClient::FilesGrab => {
-                    lk(&tx).send(&ToServer::FilesGrabbed { files: Vec::new() })?;
+                    out.send(ToServer::FilesGrabbed { files: Vec::new() });
                     continue;
                 }
                 ToClient::FilesSend { .. }
@@ -509,7 +608,8 @@ fn session(
                 app.set_status("The server declined pairing", false);
                 return Ok(Duration::from_secs(15));
             }
-            ToClient::Welcome { server_name: n } => {
+            ToClient::Welcome { server_name: n, version } => {
+                out.peer_version(version);
                 *lk(&app.pairing_code) = None;
                 *lk(&app.pair_with) = None;
                 server_name = n.clone();
@@ -522,7 +622,7 @@ fn session(
                 if app.cfg().last_server_address.as_deref() != Some(ip.as_str()) {
                     app.update_config(|c| c.last_server_address = Some(ip));
                 }
-                rx.set_read_timeout(Some(Duration::from_secs(12)))?;
+                patience = GONE_AFTER;
                 live.connected.store(true, Ordering::Relaxed);
                 app.set_status(format!("Connected to {n} ({w}×{h})"), true);
             }
@@ -530,6 +630,7 @@ fn session(
                 log::debug!("mouse arrived at ({x}, {y})");
                 crate::flight::rec("enter", "x y", &[x as i64, y as i64]);
                 let _ = away_tx.send(None);
+                typed = 0;
                 inj.move_to(x, y);
                 *lk(&app.active_screen) = cfg.name.clone();
                 app.repaint();
@@ -540,33 +641,42 @@ fn session(
             }
             ToClient::Button { button, down } => {
                 if down {
-                    buttons.insert(button);
+                    held.buttons.insert(button);
                     // Mac: a drag that starts after this press changes the drag pasteboard.
                     #[cfg(target_os = "macos")]
                     if button == crate::proto::BTN_LEFT {
                         drag_count = crate::mac_files::drag_change_count();
                     }
                 } else {
-                    buttons.remove(&button);
+                    held.buttons.remove(&button);
                 }
-                inj.button(button, down);
+                let ok = inj.button(button, down);
+                crate::flight::rec("button", "button down ok", &[button as i64, down as i64, ok as i64]);
             }
             ToClient::Wheel { dx, dy } => inj.wheel(dx, dy),
             ToClient::Key { code, down } => {
                 if down {
-                    keys.insert(code);
+                    held.keys.insert(code);
+                    typed += 1;
                 } else {
-                    keys.remove(&code);
+                    held.keys.remove(&code);
                 }
-                inj.key(code, down);
+                let ok = inj.key(code, down);
+                // That a key was typed, and whether it worked; never which.
+                crate::flight::rec("key", "code down ok", &[crate::flight::key_id(code), down as i64, ok as i64]);
+                if !ok && !typing_failed {
+                    typing_failed = true;
+                    log::error!("this computer refused a key: {}", io::Error::last_os_error());
+                    app.problem("Typing from the other computer isn't reaching this one: the system refused a key. Restarting Edgehop here may help");
+                }
             }
             ToClient::Leave => {
-                log::debug!("mouse left for {server_name}");
-                crate::flight::note("leave", format!("mouse left for {server_name}"));
-                for k in keys.drain() {
+                log::debug!("mouse left for {server_name}; {typed} key press(es) typed here meanwhile");
+                crate::flight::note("leave", format!("mouse left for {server_name}; {typed} key press(es) typed here"));
+                for k in held.keys.drain() {
                     inj.key(k, false);
                 }
-                for b in buttons.drain() {
+                for b in held.buttons.drain() {
                     inj.button(b, false);
                 }
                 *lk(&app.active_screen) = server_name.clone();
@@ -580,71 +690,24 @@ fn session(
                     now.dim_when_away.then_some(now.dim_level.clamp(5, 90)),
                 )));
                 if now.clipboard {
-                    // Clipboard helpers can be slow (or stuck while the screen is
-                    // locked): read it off the input thread.
-                    let (tx2, last) = (tx.clone(), last_clip.clone());
-                    let me = cfg.name.clone();
-                    thread::spawn(move || {
-                        let clip = if let Some(paths) = crate::clipboard::get_files() {
-                            if transfer::is_received(&paths) {
-                                return; // files we received: nothing new to send back
-                            }
-                            match transfer::outbox().offer(&me, &paths) {
-                                Ok(manifest) => Clip::Files { manifest },
-                                Err(e) => {
-                                    log::warn!("couldn't read the copied files: {e}");
-                                    return;
-                                }
-                            }
-                        } else {
-                            let text = crate::clipboard::get().filter(|t| !t.trim().is_empty());
-                            match text {
-                                Some(t) if t.contains("edgehop-probe") => return,
-                                Some(text) => Clip::Text { text },
-                                None => match crate::clipboard::get_image_png() {
-                                    Some(p) => Clip::Image { png: files::b64(&p) },
-                                    None => return,
-                                },
-                            }
-                        };
-                        log::debug!("clipboard here: {}", clip.describe());
-                        let fresh = match (&*lk(&last), &clip) {
-                            (Some(Clip::Text { text: a }), Clip::Text { text: b }) => a.trim() != b.trim(),
-                            (prev, now) => prev.as_ref() != Some(now),
-                        };
-                        if !fresh {
-                            log::debug!("clipboard unchanged since last time; not sending");
-                        }
-                        if fresh {
-                            *lk(&last) = Some(clip.clone());
-                            let msg = match clip {
-                                Clip::Text { text } => ToServer::Clipboard { text },
-                                Clip::Image { png } => ToServer::ClipboardImage { png },
-                                Clip::Files { manifest } => ToServer::ClipboardFiles { manifest },
-                            };
-                            let _ = lk(&tx2).send(&msg);
-                        }
-                    });
+                    let _ = clip.send(Job::Share { to: out.clone(), me: cfg.name.clone() });
                 }
             }
             ToClient::Clipboard { text } => {
                 if app.cfg().clipboard {
-                    *lk(&last_clip) = Some(Clip::Text { text: text.clone() });
-                    thread::spawn(move || crate::clipboard::set(&text));
+                    let _ = clip.send(Job::Set(Clip::Text { text }));
                 }
             }
             ToClient::ClipboardImage { png } => {
                 if app.cfg().clipboard {
-                    *lk(&last_clip) = Some(Clip::Image { png: png.clone() });
-                    thread::spawn(move || {
-                        if let Some(bytes) = files::unb64(&png) {
-                            crate::clipboard::set_image_png(&bytes);
-                            log::info!("clipboard image received ({})", files::human(bytes.len() as u64));
-                        }
-                    });
+                    log::info!("clipboard image received ({})", files::human(png.len() as u64 * 3 / 4));
+                    let _ = clip.send(Job::Set(Clip::Image { png }));
                 }
             }
-            ToClient::Ping => lk(&tx).send(&ToServer::Pong)?,
+            ToClient::Part { .. } => {} // put together by the reader
+            ToClient::Ping => {
+                        out.send(ToServer::Pong);
+                    },
             ToClient::Replaced => {
                 // Without this the two copies take turns knocking each other off.
                 log::warn!(
@@ -661,13 +724,13 @@ fn session(
                 }
             }
             ToClient::GetLogs => {
-                let tx2 = tx.clone();
+                let out2 = out.clone();
                 thread::spawn(move || {
                     let mut text = crate::diag::local_log(6000);
                     text.push_str(&format!("\n\n---- system: {} ----\n", crate::platform::environment()));
                     text.push_str(&crate::flight::dump());
                     log::debug!("sending my log to the server ({} lines)", text.lines().count());
-                    let _ = lk(&tx2).send(&ToServer::Logs { text });
+                    out2.send_big(ToServer::Logs { text });
                 });
             }
             ToClient::FilesGrab => {
@@ -688,35 +751,35 @@ fn session(
                         inj.key(1, false);
                     }
                     *lk(&grabbed) = files.clone();
-                    lk(&tx).send(&ToServer::FilesGrabbed { files })?;
+                    out.send(ToServer::FilesGrabbed { files });
                 }
                 // Elsewhere: cancel the drag in the file manager (Esc) and copy
-                // the selection it was dragging (Ctrl+C).
+                // the selection it was dragging (Ctrl+C). Asking the desktop
+                // and the clipboard can take seconds: off this thread.
                 #[cfg(not(target_os = "macos"))]
                 {
-                    if let Some(false) = hooks.and_then(|h| h.drag_source_ok()) {
-                        log::info!("drag off the edge isn't from a file manager; not carrying it");
-                        lk(&tx).send(&ToServer::FilesGrabbed { files: Vec::new() })?;
-                        continue;
-                    }
-                    let probe = crate::clipboard::Probe::start();
-                    // Esc cancels the drag; give the file manager a moment, then Ctrl+C.
-                    inj.key(1, true);
-                    inj.key(1, false);
-                    thread::sleep(Duration::from_millis(200));
-                    let modifier = inject::copy_modifier();
-                    for (code, down) in [(modifier, true), (46, true), (46, false), (modifier, false)] {
-                        inj.key(code, down);
-                    }
-                    let (tx2, grabbed2) = (tx.clone(), grabbed.clone());
+                    let (hooks, out2, grabbed2, press) = (hooks.cloned(), out.clone(), grabbed.clone(), events_tx.clone());
                     thread::spawn(move || {
+                        // Can't tell what's being dragged: leave it alone (Ctrl+C
+                        // in a terminal would stop what's running in it).
+                        if hooks.is_some_and(|h| h.drag_source_ok() != Some(true)) {
+                            log::info!("drag off the edge isn't from a file manager; not carrying it");
+                            out2.send(ToServer::FilesGrabbed { files: Vec::new() });
+                            return;
+                        }
+                        let probe = crate::clipboard::Probe::start();
+                        // Esc cancels the drag; give the file manager a moment, then Ctrl+C.
+                        let _ = press.send(Event::Keys(vec![(1, true), (1, false)]));
+                        thread::sleep(Duration::from_millis(200));
+                        let modifier = inject::copy_modifier();
+                        let _ = press.send(Event::Keys(vec![(modifier, true), (46, true), (46, false), (modifier, false)]));
                         let found = probe.files();
                         probe.restore();
                         let files: Vec<String> =
                             found.unwrap_or_default().iter().map(|p| p.to_string_lossy().into_owned()).collect();
                         log::info!("drag off the edge carries {} item(s)", files.len());
                         *lk(&grabbed2) = files.clone();
-                        let _ = lk(&tx2).send(&ToServer::FilesGrabbed { files });
+                        out2.send_big(ToServer::FilesGrabbed { files });
                     });
                 }
             }
@@ -733,12 +796,12 @@ fn session(
                 if paths.is_empty() {
                     continue;
                 }
-                let (tx2, me) = (tx.clone(), cfg.name.clone());
+                let (out2, me) = (out.clone(), cfg.name.clone());
                 thread::spawn(move || {
                     let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
                     match transfer::outbox().offer(&me, &paths) {
                         Ok(manifest) => {
-                            let _ = lk(&tx2).send(&ToServer::DropOffer { manifest });
+                            out2.send_big(ToServer::DropOffer { manifest });
                         }
                         Err(e) => log::warn!("couldn't read the dragged files: {e}"),
                     }
@@ -779,48 +842,43 @@ fn session(
                     continue;
                 }
                 if let Some(paths) = transfer::cached(&manifest) {
-                    crate::clipboard::set_files(&paths);
-                    transfer::mark_received(&paths);
-                    *lk(&last_clip) = Some(Clip::Files { manifest });
+                    let _ = clip.send(Job::SetFiles(paths, Some(manifest)));
                     continue;
                 }
                 if !transfer::begin_fetch(&manifest) {
                     continue;
                 }
-                let (app2, d, last) = (app.clone(), dialer.clone(), last_clip.clone());
+                let (app2, d, clip2) = (app.clone(), dialer.clone(), clip.clone());
                 thread::spawn(move || {
                     let r = fetch_from_server(&app2, &d, &manifest, &transfer::new_drop_dir());
                     transfer::end_fetch(&manifest);
                     match r {
                         Ok(paths) => {
                             transfer::remember(&manifest, &paths);
-                            crate::clipboard::set_files(&paths);
-                            transfer::mark_received(&paths);
                             let msg = format!("{} from {} is ready to paste", manifest.describe(), manifest.from);
-                            *lk(&last) = Some(Clip::Files { manifest });
+                            let _ = clip2.send(Job::SetFiles(paths, Some(manifest)));
                             files::notify("Files ready", &msg);
                             app2.set_status(msg, true);
                         }
                         Err(e) => {
                             log::warn!("copying files failed: {e}");
-                            app2.set_status(format!("Copying files failed: {e}"), false);
+                            app2.set_status(format!("Copying files failed: {e}"), true);
                         }
                     }
                 });
             }
             ToClient::DropOffer { manifest } => {
                 // The drop just happened: the folder under the pointer is the target.
-                let folder = hooks.and_then(|h| h.drop_folder());
-                let (app2, d) = (app.clone(), dialer.clone());
+                let (app2, d, hooks, clip2) = (app.clone(), dialer.clone(), hooks.cloned(), clip.clone());
                 thread::spawn(move || {
+                    let folder = hooks.and_then(|h| h.drop_folder());
                     let dest = folder.clone().unwrap_or_else(transfer::new_drop_dir);
                     match fetch_from_server(&app2, &d, &manifest, &dest) {
                         Ok(paths) => {
                             // In a folder already: leave the clipboard alone.
                             if folder.is_none() {
-                                crate::clipboard::set_files(&paths);
+                                let _ = clip2.send(Job::SetFiles(paths, None));
                             }
-                            transfer::mark_received(&paths);
                             let msg = match &folder {
                                 Some(dir) => format!("{} dropped into {}", manifest.describe(), dir.display()),
                                 None => format!("{} is on the clipboard. Paste with Ctrl+V.", manifest.describe()),
@@ -830,11 +888,25 @@ fn session(
                         }
                         Err(e) => {
                             log::warn!("receiving dropped files failed: {e}");
-                            app2.set_status(format!("Receiving files failed: {e}"), false);
+                            app2.set_status(format!("Receiving files failed: {e}"), true);
                         }
                     }
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_server_means_letting_go_of_keys_that_repeat() {
+        let mut h = Held::default();
+        h.keys.extend([14, 29, 42]); // Backspace, Ctrl, Shift
+        assert_eq!(h.take_repeating(), vec![14]);
+        assert_eq!(h.keys.len(), 2, "Ctrl and Shift stay down");
+        assert!(h.take_repeating().is_empty());
     }
 }

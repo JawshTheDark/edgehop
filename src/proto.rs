@@ -2,7 +2,8 @@
 use crate::transfer::Manifest;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 4: big messages may come in parts; `Welcome` says the server's version.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Shared clipboard content.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -60,6 +61,12 @@ pub enum ToServer {
     DropOffer {
         manifest: Manifest,
     },
+    /// One part of a big message (see outgoing.rs).
+    Part {
+        id: u32,
+        last: bool,
+        data: String,
+    },
 }
 
 /// Coordinates are pixels in the client's own screen space (0..width, 0..height).
@@ -68,7 +75,12 @@ pub enum ToServer {
 #[serde(tag = "t")]
 pub enum ToClient {
     PairPending { code: String },
-    Welcome { server_name: String },
+    Welcome {
+        server_name: String,
+        /// 0: a server from before 0.6.3, which doesn't say.
+        #[serde(default)]
+        version: u32,
+    },
     PairRejected,
     Enter { x: i32, y: i32 },
     Leave,
@@ -96,6 +108,23 @@ pub enum ToClient {
     DropOffer { manifest: Manifest },
     /// Open `count` data connections and serve transfer `id` from the outbox.
     OpenData { id: u64, count: u8 },
+    /// One part of a big message (see outgoing.rs).
+    Part { id: u32, last: bool, data: String },
+}
+
+impl crate::outgoing::Wire for ToServer {
+    fn part(id: u32, last: bool, data: String) -> Self {
+        ToServer::Part { id, last, data }
+    }
+}
+
+impl crate::outgoing::Wire for ToClient {
+    fn part(id: u32, last: bool, data: String) -> Self {
+        ToClient::Part { id, last, data }
+    }
+    fn replaced_by(&self, next: &Self) -> bool {
+        matches!((self, next), (ToClient::Move { .. }, ToClient::Move { .. }))
+    }
 }
 
 impl Clip {
@@ -109,12 +138,71 @@ impl Clip {
     }
 }
 
-/// A message for logs: its Debug form, cut short (images can be megabytes).
-pub fn brief(msg: &impl std::fmt::Debug) -> String {
-    let s = format!("{msg:?}");
-    if s.len() > 160 {
-        format!("{}… ({} bytes)", &s[..s.char_indices().nth(150).map_or(s.len(), |(i, _)| i)], s.len())
+/// A key for logs: which one only if it doesn't type anything. Logs get
+/// shared, and would otherwise hold whatever was typed, passwords included.
+pub fn key_name(code: u16) -> String {
+    if crate::flight::types_text(code) {
+        "a typing key".into()
     } else {
-        s
+        format!("key {code}")
+    }
+}
+
+/// How messages appear in logs: never with what was typed or copied.
+pub trait Brief {
+    fn brief(&self) -> String;
+}
+
+fn shorten(msg: &impl std::fmt::Debug) -> String {
+    let s = format!("{msg:?}");
+    match s.char_indices().nth(150) {
+        Some((i, _)) if s.len() > 160 => format!("{}… ({} bytes)", &s[..i], s.len()),
+        _ => s,
+    }
+}
+
+impl Brief for ToClient {
+    fn brief(&self) -> String {
+        match self {
+            ToClient::Key { code, down } => format!("{} {}", key_name(*code), if *down { "down" } else { "up" }),
+            ToClient::Clipboard { text } => format!("Clipboard: text ({} chars)", text.chars().count()),
+            ToClient::ClipboardImage { png } => format!("Clipboard: image ({})", crate::files::human(png.len() as u64 * 3 / 4)),
+            ToClient::Part { id, last, data } => format!("part of {id} ({} bytes{})", data.len(), if *last { ", the last" } else { "" }),
+            m => shorten(m),
+        }
+    }
+}
+
+impl Brief for ToServer {
+    fn brief(&self) -> String {
+        match self {
+            ToServer::Clipboard { text } => format!("Clipboard: text ({} chars)", text.chars().count()),
+            ToServer::ClipboardImage { png } => format!("Clipboard: image ({})", crate::files::human(png.len() as u64 * 3 / 4)),
+            ToServer::Logs { text } => format!("Logs ({} lines)", text.lines().count()),
+            ToServer::Part { id, last, data } => format!("part of {id} ({} bytes{})", data.len(), if *last { ", the last" } else { "" }),
+            m => shorten(m),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logs_never_show_what_was_typed_or_copied() {
+        for code in 1..=255u16 {
+            let shown = ToClient::Key { code, down: true }.brief();
+            assert_eq!(shown.contains(&code.to_string()), !crate::flight::types_text(code), "{shown}");
+        }
+        assert!(!ToClient::Clipboard { text: "hunter2".into() }.brief().contains("hunter2"));
+        assert!(!ToServer::Clipboard { text: "hunter2".into() }.brief().contains("hunter2"));
+        assert!(!ToClient::Part { id: 1, last: true, data: "hunter2".into() }.brief().contains("hunter2"));
+    }
+
+    #[test]
+    fn messages_from_older_versions_still_read() {
+        let w: ToClient = serde_json::from_str(r#"{"t":"Welcome","server_name":"pc"}"#).unwrap();
+        assert!(matches!(w, ToClient::Welcome { version: 0, .. }));
     }
 }

@@ -19,6 +19,7 @@ base64 = "0.22"
 png = "0.17"
 sha2 = "0.10"
 if-addrs = "0.15"
+socket2 = "0.6"
 
 # Windows: the test that reproduces our window silencing our keyboard hook.
 [target.'cfg(windows)'.dev-dependencies]
@@ -37,6 +38,7 @@ tray-icon = "0.19"
 objc2 = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+wl-clipboard-rs = "0.9.5"
 ksni = "0.2"
 dbus = "0.9"
 dbus-crossroads = "0.5"
@@ -53,7 +55,7 @@ maintainer = "edgehop"
 section = "utils"
 priority = "optional"
 depends = "$auto, libdbus-1-3"
-recommends = "wl-clipboard, xclip, x11-xserver-utils, libnotify-bin"
+recommends = "xclip, x11-xserver-utils, libnotify-bin"
 extended-description = "Synergy-style software KVM: move your mouse off the edge of one screen and onto another computer."
 maintainer-scripts = "packaging/linux/debian"
 assets = [

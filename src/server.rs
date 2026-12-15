@@ -15,7 +15,8 @@ use crate::state::{lk, AppState, ConnectedInfo, PairRequest};
 use std::collections::{HashMap, VecDeque};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use crate::outgoing::{self, Outgoing};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -84,37 +85,6 @@ pub enum FileJob {
     SendToClient { name: String, paths: Vec<String> },
 }
 
-/// Large messages (clipboard images) for one client, sent between input messages.
-pub struct Bulk {
-    q: Mutex<VecDeque<ToClient>>,
-    cv: Condvar,
-    closed: AtomicBool,
-}
-
-impl Bulk {
-    pub fn new() -> Arc<Bulk> {
-        Arc::new(Bulk { q: Mutex::new(VecDeque::new()), cv: Condvar::new(), closed: AtomicBool::new(false) })
-    }
-    /// Queue without waiting for room (rare, single large messages).
-    pub fn push_now(&self, m: ToClient) {
-        if !self.closed.load(Ordering::Relaxed) {
-            lk(&self.q).push_back(m);
-        }
-    }
-    fn pop(&self) -> Option<ToClient> {
-        let m = lk(&self.q).pop_front();
-        if m.is_some() {
-            self.cv.notify_all();
-        }
-        m
-    }
-    fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        lk(&self.q).clear();
-        self.cv.notify_all();
-    }
-}
-
 #[derive(Clone, Debug)]
 struct Pending {
     from: String,
@@ -131,8 +101,7 @@ struct Carry {
 
 pub struct Slot {
     pub id: u64,
-    pub tx: mpsc::Sender<ToClient>,
-    pub bulk: Arc<Bulk>,
+    pub tx: Outgoing<ToClient>,
     /// When we last heard anything from this client (`recovery::now_ms`).
     pub last_seen: Arc<AtomicU64>,
     pub w: i32,
@@ -428,7 +397,7 @@ impl Core {
 
     /// Send to a client; false if it isn't connected.
     pub fn send_to(&self, name: &str, msg: ToClient) -> bool {
-        self.clients.get(name).map_or(false, |s| s.tx.send(msg).is_ok())
+        self.clients.get(name).map_or(false, |s| s.tx.send(msg))
     }
 
     fn send(&self, name: &str, msg: ToClient) {
@@ -453,15 +422,13 @@ impl Core {
                 slot.clip_gen = gen;
                 log::debug!("clipboard -> {name}: {}", clip.describe());
                 match clip {
-                    Clip::Text { text } => {
-                        let _ = slot.tx.send(ToClient::Clipboard { text });
-                    }
-                    // Images can be megabytes: send them in the gaps between input.
-                    Clip::Image { png } => slot.bulk.push_now(ToClient::ClipboardImage { png }),
+                    // Any of these can be big: they go out in the gaps between input.
+                    Clip::Text { text } => slot.tx.send_big(ToClient::Clipboard { text }),
+                    Clip::Image { png } => slot.tx.send_big(ToClient::ClipboardImage { png }),
                     // Only the file list; the client pulls the contents itself.
                     Clip::Files { manifest } => {
                         if manifest.from != name {
-                            let _ = slot.tx.send(ToClient::ClipboardFiles { manifest });
+                            slot.tx.send_big(ToClient::ClipboardFiles { manifest });
                         }
                     }
                 }
@@ -914,13 +881,6 @@ impl Core {
     /// A key from a Windows keyboard hook.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn on_key(&mut self, vk: u32, scan: u32, extended: bool, down: bool) -> bool {
-        log::trace!(
-            "key vk={vk:#04x} scan={scan:#04x}{} {} -> {:?} on {}",
-            if extended { " ext" } else { "" },
-            if down { "down" } else { "up" },
-            crate::keymap::win_to_evdev(scan, extended, vk),
-            self.active
-        );
         if vk == VK_SCROLL {
             return self.on_evdev_key(KEY_SCROLLLOCK, down);
         }
@@ -971,7 +931,7 @@ impl Core {
         if !self.is_remote() {
             return false;
         }
-        log::trace!("key {code} {} on {}{}", if down { "down" } else { "up" }, self.active, if here { " (was pressed here)" } else { "" });
+        log::trace!("{} {} on {}{}", crate::proto::key_name(code), if down { "down" } else { "up" }, self.active, if here { " (was pressed here)" } else { "" });
         // A Mac sharing its keyboard: Command does what Ctrl does elsewhere.
         let code = if self.command_is_ctrl {
             match code {
@@ -1149,9 +1109,6 @@ impl Core {
         if self.clients.get(name).map(|s| s.id) == Some(id) {
             if self.carry.as_ref().map_or(false, |c| c.from == name) {
                 self.carry = None;
-            }
-            if let Some(s) = self.clients.get(name) {
-                s.bulk.close();
             }
             if self.active == name {
                 self.go_home();
@@ -1370,7 +1327,6 @@ impl ServerEngine {
                                     log::debug!("clipboard unchanged since last read (seq {seq})");
                                     return;
                                 }
-                                ours = Some(seq);
                             }
                             let clip = if let Some(paths) = crate::clipboard::get_files() {
                                 if transfer::is_received(&paths) {
@@ -1399,11 +1355,18 @@ impl ServerEngine {
                                 }
                                 None => log::debug!("local clipboard: nothing to share"),
                             }
+                            // Only now: if another program held the clipboard, try again next time.
+                            #[cfg(windows)]
+                            if crate::win32::clipboard_is_free() {
+                                ours = Some(unsafe { crate::win32::GetClipboardSequenceNumber() });
+                            }
                         }
                         ClipJob::SetLocal(c) => {
                             log::debug!("updating local clipboard: {}", c.describe());
                             match c {
-                                Clip::Text { text } => crate::clipboard::set(&text),
+                                Clip::Text { text } => {
+                                    crate::clipboard::set(&text);
+                                }
                                 Clip::Image { png } => {
                                     if let Some(bytes) = files::unb64(&png) {
                                         crate::clipboard::set_image_png(&bytes);
@@ -1609,7 +1572,7 @@ fn handle_client(s: &Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
         log::debug!("{addr} opened a transfer connection for {id:#x}");
         return data_connection(s, tx, rx, &remote_key, id);
     }
-    let ToServer::Hello { name, width, height, os, .. } = first else {
+    let ToServer::Hello { name, width, height, os, version } = first else {
         return Err(std::io::Error::other("expected hello"));
     };
     log::debug!("hello from {addr}: name {name:?}, screen {width}x{height}, {os}");
@@ -1686,16 +1649,16 @@ fn handle_client(s: &Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
         }
     }
 
-    tx.send(&ToClient::Welcome { server_name: cfg.name.clone() })?;
+    tx.send(&ToClient::Welcome { server_name: cfg.name.clone(), version: PROTOCOL_VERSION })?;
     // Clients log as much as the server does (debug mode is set in one place).
     tx.send(&ToClient::SetLogLevel { level: crate::state::log_level_name() })?;
 
     let id = s.next_id.fetch_add(1, Ordering::Relaxed);
-    let (mtx, mrx) = mpsc::channel::<ToClient>();
+    let (mtx, queue) = outgoing::queue::<ToClient>();
+    mtx.peer_version(version);
     lk(&s.streams).insert(id, raw.try_clone()?);
-    let bulk = Bulk::new();
     let last_seen = Arc::new(AtomicU64::new(now_ms()));
-    let slot = Slot { id, tx: mtx, bulk: bulk.clone(), last_seen: last_seen.clone(), w: width, h: height, clip_gen: 0 };
+    let slot = Slot { id, tx: mtx, last_seen: last_seen.clone(), w: width, h: height, clip_gen: 0 };
     let replaced = lk(&s.core).add_client(&name, slot);
     let placed = lk(&s.core).ensure_placed(&name);
     if !placed.is_empty() {
@@ -1728,56 +1691,24 @@ fn handle_client(s: &Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
     log::info!("{name} connected from {addr} ({width}x{height})");
     app.set_status(format!("{} computer(s) connected", lk(&app.connected).len()), true);
 
-    // Writer thread: input first (coalescing mouse moves), file data in the gaps.
+    // Writer thread: input first, big things in parts in the gaps.
     let writer_stream = raw.try_clone()?;
-    let writer_bulk = bulk.clone();
-    thread::spawn(move || {
-        let mut held: Option<ToClient> = None;
-        loop {
-            let next = match held.take() {
-                Some(m) => Some(m),
-                None => match mrx.try_recv() {
-                    Ok(m) => Some(m),
-                    Err(mpsc::TryRecvError::Empty) => None,
-                    Err(mpsc::TryRecvError::Disconnected) => break,
-                },
-            };
-            let mut msg = match next {
-                Some(m) => m,
-                None => match writer_bulk.pop() {
-                    Some(chunk) => chunk,
-                    None => match mrx.recv_timeout(Duration::from_millis(25)) {
-                        Ok(m) => m,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    },
-                },
-            };
-            if matches!(msg, ToClient::Move { .. }) {
-                while let Ok(next) = mrx.try_recv() {
-                    if matches!(next, ToClient::Move { .. }) {
-                        msg = next;
-                    } else {
-                        held = Some(next);
-                        break;
-                    }
-                }
-            }
-            if tx.send(&msg).is_err() {
-                let _ = writer_stream.shutdown(Shutdown::Both);
-                break;
-            }
-        }
-        writer_bulk.close();
-    });
+    thread::Builder::new().name("writer".into()).spawn(move || queue.run(tx, writer_stream))?;
 
     rx.set_read_timeout(Some(Duration::from_secs(12)))?;
+    let mut parts = outgoing::Assembler::default();
     let result = loop {
-        let msg = rx.recv::<ToServer>();
+        let mut msg = rx.recv::<ToServer>();
         if let Ok(m) = &msg {
             last_seen.store(now_ms(), Ordering::Relaxed);
             if !matches!(m, ToServer::Pong) {
-                log::trace!("<- {name}: {}", crate::proto::brief(m));
+                log::trace!("<- {name}: {}", m.brief());
+            }
+        }
+        if let Ok(ToServer::Part { id, last, data }) = &msg {
+            match parts.add(*id, *last, data) {
+                Some(whole) => msg = Ok(whole),
+                None => continue,
             }
         }
         match msg {
@@ -1921,7 +1852,7 @@ fn receive_clipboard_files(s: Arc<Shared>, m: Manifest) {
             }
             Err(e) => {
                 log::warn!("copying {} from {} failed: {e}", m.describe(), m.from);
-                app.set_status(format!("Copying files from {} failed: {e}", m.from), false);
+                app.set_status(format!("Copying files from {} failed: {e}", m.from), true);
             }
         }
     });
@@ -1937,8 +1868,11 @@ fn receive_drop(s: Arc<Shared>, m: Manifest) {
         let dest = folder.clone().unwrap_or_else(transfer::new_drop_dir);
         match fetch_from_client(&s, &m, &dest) {
             Ok(paths) => {
-                crate::clipboard::set_files(&paths);
-                transfer::mark_received(&paths);
+                // In a folder already: leave the clipboard alone.
+                if folder.is_none() {
+                    crate::clipboard::set_files(&paths);
+                    transfer::mark_received(&paths);
+                }
                 let msg = match &folder {
                     Some(dir) => format!("{} from {} dropped into {}", m.describe(), m.from, dir.display()),
                     None => format!("{} from {} is ready to paste", m.describe(), m.from),
@@ -1947,7 +1881,7 @@ fn receive_drop(s: Arc<Shared>, m: Manifest) {
             }
             Err(e) => {
                 log::warn!("receiving dropped files failed: {e}");
-                s.app.set_status(format!("Receiving files from {} failed: {e}", m.from), false);
+                s.app.set_status(format!("Receiving files from {} failed: {e}", m.from), true);
             }
         }
     });
@@ -2424,7 +2358,7 @@ mod tests {
     }
 
     /// The user's real setup with the Surface (1520x1014) below monitor 1.
-    fn setup(fit: bool) -> (Core, mpsc::Receiver<ToClient>, Arc<Mutex<(i32, i32)>>) {
+    fn setup(fit: bool) -> (Core, outgoing::Queue<ToClient>, Arc<Mutex<(i32, i32)>>) {
         let mut cfg = Config::default();
         cfg.name = "pc".into();
         let mons = user_monitors();
@@ -2433,12 +2367,12 @@ mod tests {
         cfg.screens = vec![ScreenPos { name: "surface".into(), x, y, scale, w: 1520, h: 1014, fit }];
         let cursor = Arc::new(Mutex::new((0, 0)));
         let mut core = Core::new(&cfg, Box::new(FakeDesk { mons, cursor: cursor.clone() }), None);
-        let (tx, rx) = mpsc::channel();
-        core.add_client("surface", Slot { id: 1, tx, bulk: Bulk::new(), last_seen: Arc::new(AtomicU64::new(now_ms())), w: 1520, h: 1014, clip_gen: 0 });
+        let (tx, rx) = outgoing::queue();
+        core.add_client("surface", Slot { id: 1, tx, last_seen: Arc::new(AtomicU64::new(now_ms())), w: 1520, h: 1014, clip_gen: 0 });
         (core, rx, cursor)
     }
 
-    fn enter_pos(rx: &mpsc::Receiver<ToClient>) -> (i32, i32) {
+    fn enter_pos(rx: &outgoing::Queue<ToClient>) -> (i32, i32) {
         for m in rx.try_iter() {
             if let ToClient::Enter { x, y } = m {
                 return (x, y);
@@ -2753,7 +2687,7 @@ mod tests {
         let (mut core, rx, _) = setup(true);
         core.local_clipboard(Clip::Text { text: "hello".into() });
         core.on_mouse_move(500, 1079);
-        assert!(rx.try_iter().any(|m| matches!(m, ToClient::Clipboard { ref text } if text == "hello")));
+        assert!(matches!(rx.pop_big(), Some(ToClient::Clipboard { ref text }) if text == "hello"));
     }
 
     #[test]
@@ -2762,8 +2696,8 @@ mod tests {
         cfg.name = "pc".into();
         let cursor = Arc::new(Mutex::new((0, 0)));
         let mut core = Core::new(&cfg, Box::new(FakeDesk { mons: user_monitors(), cursor }), None);
-        let (tx, _rx) = mpsc::channel();
-        core.add_client("surface", Slot { id: 1, tx, bulk: Bulk::new(), last_seen: Arc::new(AtomicU64::new(now_ms())), w: 1520, h: 1014, clip_gen: 0 });
+        let (tx, _rx) = outgoing::queue();
+        core.add_client("surface", Slot { id: 1, tx, last_seen: Arc::new(AtomicU64::new(now_ms())), w: 1520, h: 1014, clip_gen: 0 });
         let placed = core.ensure_placed("surface");
         assert_eq!(placed.len(), 1, "placed");
         assert_eq!((placed[0].x, placed[0].y), (0.0, 1080.0));
@@ -2783,7 +2717,7 @@ mod tests {
 
     /// A friend's setup: one monitor, "fedora" stretched below it, and
     /// "delacroix" attached to fedora's left edge (touching no monitor).
-    fn two_laptops() -> (Core, mpsc::Receiver<ToClient>, mpsc::Receiver<ToClient>) {
+    fn two_laptops() -> (Core, outgoing::Queue<ToClient>, outgoing::Queue<ToClient>) {
         use crate::layout::{attach, snap, Side};
         let mut cfg = Config::default();
         cfg.name = "pc".into();
@@ -2796,9 +2730,9 @@ mod tests {
         cfg.screens = vec![fedora, delacroix];
         let cursor = Arc::new(Mutex::new((0, 0)));
         let mut core = Core::new(&cfg, Box::new(FakeDesk { mons, cursor }), None);
-        let slot = |id, tx, w, h| Slot { id, tx, bulk: Bulk::new(), last_seen: Arc::new(AtomicU64::new(now_ms())), w, h, clip_gen: 0 };
-        let (ftx, frx) = mpsc::channel();
-        let (dtx, drx) = mpsc::channel();
+        let slot = |id, tx, w, h| Slot { id, tx, last_seen: Arc::new(AtomicU64::new(now_ms())), w, h, clip_gen: 0 };
+        let (ftx, frx) = outgoing::queue();
+        let (dtx, drx) = outgoing::queue();
         core.add_client("fedora", slot(1, ftx, 3072, 1920));
         core.add_client("delacroix", slot(2, dtx, 1408, 881));
         (core, frx, drx)
@@ -3054,7 +2988,7 @@ mod tests {
             !rx.try_iter().any(|m| matches!(m, ToClient::ClipboardImage { .. })),
             "images don't go down the input channel"
         );
-        let queued = core.clients["surface"].bulk.pop();
+        let queued = rx.pop_big();
         assert!(matches!(queued, Some(ToClient::ClipboardImage { ref png }) if png == "iVBORw0KGgo="));
     }
 }
