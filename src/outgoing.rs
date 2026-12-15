@@ -5,6 +5,7 @@
 use crate::net::FrameSender;
 use crate::state::lk;
 use serde::{de::DeserializeOwned, Serialize};
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::net::{Shutdown, TcpStream};
 use std::sync::{mpsc, Arc, Mutex};
@@ -27,8 +28,9 @@ pub trait Wire: Serialize + DeserializeOwned + Send + 'static {
 }
 
 struct Shared<T> {
+    /// Whole, as given. Whoever adds one may be holding up the input hook:
+    /// never do anything slow, least of all wait, with this locked.
     big: Mutex<VecDeque<T>>,
-    next_id: std::sync::atomic::AtomicU32,
     /// The other side understands parts.
     parts: std::sync::atomic::AtomicBool,
     gone: std::sync::atomic::AtomicBool,
@@ -50,17 +52,19 @@ impl<T> Clone for Outgoing<T> {
 pub struct Queue<T> {
     small: mpsc::Receiver<T>,
     shared: Arc<Shared<T>>,
+    /// What's left to send of the big one being sent.
+    parts: RefCell<VecDeque<T>>,
+    next_id: Cell<u32>,
 }
 
 pub fn queue<T: Wire>() -> (Outgoing<T>, Queue<T>) {
     let (tx, rx) = mpsc::channel();
     let shared = Arc::new(Shared {
         big: Mutex::new(VecDeque::new()),
-        next_id: Default::default(),
         parts: Default::default(),
         gone: Default::default(),
     });
-    (Outgoing { small: tx, shared: shared.clone() }, Queue { small: rx, shared })
+    (Outgoing { small: tx, shared: shared.clone() }, Queue { small: rx, shared, parts: RefCell::default(), next_id: Cell::new(0) })
 }
 
 use std::sync::atomic::Ordering::Relaxed;
@@ -77,35 +81,9 @@ impl<T: Wire> Outgoing<T> {
 
     /// Possibly big, and never urgent: clipboard contents, lists of files.
     pub fn send_big(&self, m: T) {
-        if self.shared.gone.load(Relaxed) {
-            return;
-        }
-        if !self.shared.parts.load(Relaxed) {
+        if !self.shared.gone.load(Relaxed) {
             lk(&self.shared.big).push_back(m);
-            return;
         }
-        let Ok(json) = serde_json::to_string(&m) else { return };
-        if json.len() > MAX_WHOLE {
-            log::warn!("not sending something of {}: too much for one message", crate::files::human(json.len() as u64));
-            return;
-        }
-        if json.len() <= PART {
-            lk(&self.shared.big).push_back(m);
-            return;
-        }
-        let id = self.shared.next_id.fetch_add(1, Relaxed);
-        let mut parts = Vec::with_capacity(json.len() / PART + 1);
-        let mut rest = json.as_str();
-        while !rest.is_empty() {
-            let mut n = rest.len().min(PART);
-            while !rest.is_char_boundary(n) {
-                n -= 1;
-            }
-            let (now, later) = rest.split_at(n);
-            parts.push(T::part(id, later.is_empty(), now.to_string()));
-            rest = later;
-        }
-        lk(&self.shared.big).extend(parts);
     }
 }
 
@@ -123,6 +101,41 @@ impl<T: Wire> Queue<T> {
 }
 
 impl<T: Wire> Queue<T> {
+    /// The next big message, or the next part of one.
+    fn next_big(&self) -> Option<T> {
+        if let Some(p) = self.parts.borrow_mut().pop_front() {
+            return Some(p);
+        }
+        // On its own line, so the lock is let go at once.
+        let m = lk(&self.shared.big).pop_front();
+        let m = m?;
+        if !self.shared.parts.load(Relaxed) {
+            return Some(m);
+        }
+        let json = serde_json::to_string(&m).ok()?;
+        if json.len() > MAX_WHOLE {
+            log::warn!("not sending something of {}: too much for one message", crate::files::human(json.len() as u64));
+            return None;
+        }
+        if json.len() <= PART {
+            return Some(m);
+        }
+        let id = self.next_id.get();
+        self.next_id.set(id.wrapping_add(1));
+        let mut parts = self.parts.borrow_mut();
+        let mut rest = json.as_str();
+        while !rest.is_empty() {
+            let mut n = rest.len().min(PART);
+            while !rest.is_char_boundary(n) {
+                n -= 1;
+            }
+            let (now, later) = rest.split_at(n);
+            parts.push_back(T::part(id, later.is_empty(), now.to_string()));
+            rest = later;
+        }
+        parts.pop_front()
+    }
+
     /// The next message to send: anything small first, else one big one or
     /// part. None when nothing came within `wait`; Err when all senders are gone.
     pub fn next(&self, held: &mut Option<T>, wait: Duration) -> Result<Option<T>, ()> {
@@ -131,14 +144,16 @@ impl<T: Wire> Queue<T> {
             None => match self.small.try_recv() {
                 Ok(m) => Some(m),
                 Err(mpsc::TryRecvError::Disconnected) => return Err(()),
-                Err(mpsc::TryRecvError::Empty) => match lk(&self.shared.big).pop_front() {
-                    Some(m) => return Ok(Some(m)),
-                    None => match self.small.recv_timeout(wait) {
+                Err(mpsc::TryRecvError::Empty) => {
+                    if let Some(m) = self.next_big() {
+                        return Ok(Some(m));
+                    }
+                    match self.small.recv_timeout(wait) {
                         Ok(m) => Some(m),
                         Err(mpsc::RecvTimeoutError::Timeout) => None,
                         Err(mpsc::RecvTimeoutError::Disconnected) => return Err(()),
-                    },
-                },
+                    }
+                }
             },
         };
         let Some(mut m) = first else { return Ok(None) };

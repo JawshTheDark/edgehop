@@ -3000,4 +3000,71 @@ mod tests {
         let queued = rx.pop_big();
         assert!(matches!(queued, Some(ToClient::ClipboardImage { ref png }) if png == "iVBORw0KGgo="));
     }
+
+    /// Crossing with a screenshot on the clipboard, over a real connection
+    /// with its sender running: switching must never wait for the sending (the
+    /// input hook needs the same lock), and keys must overtake the picture.
+    #[test]
+    fn crossing_with_a_big_clipboard_never_holds_up_input() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let (key, _) = net::generate_keypair();
+            let mut c = net::connect_handshake(TcpStream::connect(at).unwrap(), &key).unwrap();
+            let (mut parts, mut got) = (outgoing::Assembler::default(), Vec::new());
+            loop {
+                let m = match c.rx.recv::<ToClient>().unwrap() {
+                    ToClient::Part { id, last, data } => match parts.add(id, last, &data) {
+                        Some(whole) => whole,
+                        None => continue,
+                    },
+                    m => m,
+                };
+                let done = matches!(m, ToClient::Leave);
+                got.push(m);
+                if done {
+                    return got;
+                }
+            }
+        });
+        let (key, _) = net::generate_keypair();
+        let (stream, _) = listener.accept().unwrap();
+        let raw = stream.try_clone().unwrap();
+        let h = net::accept_handshake(stream, &key).unwrap();
+        let (mut core, _rx, _) = setup(true);
+        let (tx, queue) = outgoing::queue();
+        tx.peer_version(PROTOCOL_VERSION);
+        core.add_client("surface", Slot { id: 2, tx, last_seen: Arc::new(AtomicU64::new(now_ms())), w: 1520, h: 1014, clip_gen: 0 });
+        thread::spawn(move || queue.run(h.tx, raw));
+        thread::sleep(Duration::from_millis(100)); // the sender is waiting for work
+        let png = "iVBORw0KGgo".repeat(700_000); // 7.7 MB
+        let mut worst = Duration::ZERO;
+        let mut timed = |f: &mut dyn FnMut(&mut Core)| {
+            let start = Instant::now();
+            f(&mut core);
+            worst = worst.max(start.elapsed());
+        };
+        timed(&mut |c| {
+            c.on_mouse_move(500, 1079);
+        });
+        // The clipboard is read on another thread, and is ready just after.
+        timed(&mut |c| c.local_clipboard(Clip::Image { png: png.clone() }));
+        for _ in 0..50 {
+            timed(&mut |c| {
+                c.on_evdev_key(30, true);
+                c.on_evdev_key(30, false);
+            });
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(worst < Duration::from_millis(60), "switching was held up for {worst:?}");
+        // Leave is small: without this it would overtake the picture too.
+        thread::sleep(Duration::from_millis(1500));
+        core.send("surface", ToClient::Leave);
+        let got = client.join().unwrap();
+        let keys = got.iter().filter(|m| matches!(m, ToClient::Key { .. })).count();
+        assert_eq!(keys, 100, "every key arrives");
+        let picture = got.iter().position(|m| matches!(m, ToClient::ClipboardImage { png: p } if *p == png)).expect("the picture arrives whole");
+        let first_key = got.iter().position(|m| matches!(m, ToClient::Key { .. })).unwrap();
+        assert!(first_key < picture, "keys don't wait for the picture");
+    }
 }
