@@ -106,6 +106,9 @@ pub fn dump() -> String {
 /// lines that explain them.
 pub fn log_dump(reason: &str) {
     const KEEP: usize = 5;
+    if cfg!(test) {
+        return; // not among the real logs of whoever runs the tests
+    }
     let log = crate::state::log_path();
     let Some(dir) = log.parent() else { return };
     let stamp = crate::platform::local_datetime().replace([':', ' '], "-");
