@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn the_message_names_the_program() {
-        assert!(explain(Some("Tman.exe"), false).contains("Tman.exe"));
+        assert!(explain(Some("Taskmgr.exe"), false).contains("Taskmgr.exe"));
         assert!(explain(None, true).contains("system screen"));
     }
 
