@@ -271,6 +271,9 @@ impl Gui {
         // macOS: on the first frame, once the app is running.
         // The window is up: requests for it made while it was opening are answered.
         app.window_opened();
+        // Before anything is typed for another computer with this window in front.
+        #[cfg(windows)]
+        crate::input_check::stop_raw_input();
         let tray = if cfg!(windows) {
             let mut tray = tray::create(app.clone());
             // Started hidden at sign-in, before Windows' notification area is

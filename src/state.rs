@@ -55,6 +55,8 @@ pub struct AppState {
     pub config: Mutex<Config>,
     pub status: Mutex<String>,
     pub connected_ok: Mutex<bool>,
+    /// The latest problem the user was told about, and when.
+    pub alert: Mutex<Option<(String, std::time::Instant)>>,
     pub active_screen: Mutex<String>,
     pub connected: Mutex<Vec<ConnectedInfo>>,
     pub pending: Mutex<Vec<PairRequest>>,
@@ -89,6 +91,7 @@ impl AppState {
             config: Mutex::new(cfg),
             status: Mutex::new("Stopped".into()),
             connected_ok: Mutex::new(false),
+            alert: Mutex::new(None),
             active_screen: Mutex::new(String::new()),
             connected: Mutex::new(Vec::new()),
             pending: Mutex::new(Vec::new()),
@@ -165,6 +168,14 @@ impl AppState {
         *lk(&self.status) = s;
         *lk(&self.connected_ok) = ok;
         self.repaint();
+    }
+
+    /// Something the user has to know about now: in the window, and as a
+    /// notification for when the window isn't open. The connection is fine.
+    pub fn problem(&self, text: &str) {
+        self.set_status(text, true);
+        *lk(&self.alert) = Some((text.to_string(), std::time::Instant::now()));
+        crate::update::notify("Edgehop", text);
     }
 
     pub fn cfg(&self) -> Config {

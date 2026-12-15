@@ -20,6 +20,10 @@ png = "0.17"
 sha2 = "0.10"
 if-addrs = "0.15"
 
+# Windows: the test that reproduces our window silencing our keyboard hook.
+[target.'cfg(windows)'.dev-dependencies]
+winit = "0.30"
+
 [build-dependencies]
 winresource = "0.1"
 

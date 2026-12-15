@@ -12,6 +12,8 @@ mod flight;
 mod gui;
 mod icon;
 mod inject;
+#[cfg(windows)]
+mod input_check;
 #[cfg(target_os = "linux")]
 mod kde;
 #[cfg(target_os = "linux")]

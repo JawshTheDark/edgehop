@@ -732,18 +732,30 @@ pub fn foreground_description() -> String {
     }
 }
 
+/// The program in front, if it runs as administrator (its keyboard input is
+/// hidden from normal programs), and whether a system screen is up instead.
+pub fn foreground_admin() -> (Option<String>, bool) {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return (None, true);
+    }
+    let admin = elevated_window(hwnd);
+    (admin.then(|| foreground_program().unwrap_or_else(|| "a program running as administrator".into())), false)
+}
+
 /// Does the window at (x, y) belong to a program running as administrator
 /// (or one we aren't allowed to look at, which comes to the same)? Windows
 /// doesn't show a normal program's mouse hook the mouse while it's over one.
 /// Not for the input hook: finding the window can wait on that window.
 pub fn elevated_at(x: i32, y: i32) -> bool {
+    let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    !hwnd.is_null() && elevated_window(hwnd)
+}
+
+fn elevated_window(hwnd: HANDLE) -> bool {
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_ELEVATION: u32 = 20;
     unsafe {
-        let hwnd = WindowFromPoint(POINT { x, y });
-        if hwnd.is_null() {
-            return false;
-        }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);

@@ -1141,6 +1141,7 @@ dependencies = [
  "sha2",
  "snow",
  "tray-icon",
+ "winit",
  "winresource",
 ]
 

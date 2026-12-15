@@ -172,6 +172,8 @@ pub struct Core {
     server_clip_gen: u64,
     pub clip_jobs: Option<mpsc::Sender<ClipJob>>,
     pub file_jobs: Option<mpsc::Sender<FileJob>>,
+    /// Wakes the watchdog, to check right away that input still reaches us.
+    pub check_input: Option<mpsc::Sender<()>>,
     left_local: bool,
     left_remote: bool,
     edge_pushes: u32,
@@ -255,6 +257,7 @@ impl Core {
             server_clip_gen: 0,
             clip_jobs: None,
             file_jobs: None,
+            check_input: None,
             left_local: false,
             left_remote: false,
             edge_pushes: 0,
@@ -1053,6 +1056,9 @@ impl Core {
             if self.hide_cursor {
                 self.desk.set_cursor_visible(false);
             }
+            if let Some(tx) = &self.check_input {
+                let _ = tx.send(());
+            }
         }
         self.active = name.clone();
         self.cx = cx;
@@ -1208,7 +1214,7 @@ impl Core {
     /// over a window that runs as administrator, like Task Manager, or one
     /// is in front). Nothing gets to the other computer any more, and this
     /// one's pointer moves about hidden: bring it back where it can be seen.
-    pub fn capture_lost(&mut self, seen: &str) -> bool {
+    pub fn capture_lost(&mut self, seen: &str, tell: &str) -> bool {
         if !self.is_remote() {
             return false;
         }
@@ -1218,10 +1224,7 @@ impl Core {
             self.me
         );
         if let Some(app) = &self.app {
-            app.set_status(
-                "The mouse came back here: Windows doesn't let Edgehop see the mouse over a window that runs as administrator",
-                true,
-            );
+            app.problem(tell);
         }
         self.go_home();
         true
@@ -1300,6 +1303,8 @@ impl ServerEngine {
             core.clip_jobs = Some(clip_tx);
             let (file_tx, file_rx) = mpsc::channel::<FileJob>();
             core.file_jobs = Some(file_tx);
+            let (check_tx, check_rx) = mpsc::channel::<()>();
+            core.check_input = Some(check_tx);
             let shared = Arc::new(Shared {
                 app: app.clone(),
                 core: Mutex::new(core),
@@ -1457,10 +1462,13 @@ impl ServerEngine {
             thread::Builder::new()
                 .name("watchdog".into())
                 .spawn(move || {
+                    #[cfg(not(windows))]
                     let mut last_rehook: Option<Instant> = None;
-                    let mut last_dump: Option<Instant> = None;
                     while !s.stop.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_secs(1));
+                        // Every second, or at once when the mouse has just left.
+                        let _ = check_rx.recv_timeout(Duration::from_secs(1));
+                        #[cfg(windows)]
+                        capture::check_input(&s, hook_thread);
                         let mons = crate::platform::monitor_rects();
                         // Asked before taking the lock the input hook waits on.
                         #[cfg(windows)]
@@ -1483,12 +1491,9 @@ impl ServerEngine {
                         core.set_monitors(mons);
                         core.ping_all();
                         core.check_responsive();
+                        #[cfg(not(windows))]
                         if core.is_remote() && capture::look_lost() {
-                            #[cfg(windows)]
-                            let seen = capture::loss_report();
-                            #[cfg(not(windows))]
-                            let seen = String::new();
-                            core.capture_lost(&seen);
+                            core.capture_lost("", "The mouse came back here: this computer's keyboard and mouse stopped reaching Edgehop");
                         }
                         #[cfg(windows)]
                         core.set_fullscreen_app(fullscreen);
@@ -1497,20 +1502,10 @@ impl ServerEngine {
                             core.no_buttons_down();
                         }
                         drop(core);
+                        #[cfg(not(windows))]
                         if capture::look_lost() && last_rehook.map_or(true, |t| t.elapsed() > Duration::from_secs(10)) {
-                            #[cfg(windows)]
-                            log::warn!("the system dropped our input capture; reinstalling it. {}", capture::loss_report());
-                            #[cfg(not(windows))]
                             log::warn!("the system dropped our input capture; reinstalling it");
                             capture::reinstall(hook_thread);
-                            // The minutes before matter: write out the flight recorder
-                            // (at most every 5 minutes, off this thread).
-                            if last_dump.map_or(true, |t: Instant| t.elapsed() > Duration::from_secs(300)) {
-                                last_dump = Some(Instant::now());
-                                let _ = thread::Builder::new()
-                                    .name("flight-dump".into())
-                                    .spawn(|| crate::flight::log_dump("input capture was dropped"));
-                            }
                             last_rehook = Some(Instant::now());
                         }
                     }
@@ -1562,6 +1557,7 @@ impl ServerEngine {
         // (they'd otherwise keep this engine's state alive for good).
         core.clip_jobs = None;
         core.file_jobs = None;
+        core.check_input = None;
     }
 }
 
@@ -1987,6 +1983,7 @@ pub mod capture;
 #[cfg(windows)]
 mod hooks {
     use super::*;
+    use crate::input_check::{self, Remedy};
     use crate::win32::*;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -2044,6 +2041,9 @@ mod hooks {
         fn captured(&mut self, remote: bool) {
             // One spot for the whole time away: movement is measured from it.
             self.park = remote.then(park_spot);
+            if !remote && input_check::focus_taken() {
+                post(WM_APP_GIVE_FOCUS);
+            }
         }
         fn set_cursor(&mut self, x: i32, y: i32) {
             unsafe {
@@ -2070,10 +2070,15 @@ mod hooks {
         }
         fn set_mouse_capture(&mut self, on: bool) {
             MOUSE_OFF.store(!on, Ordering::Relaxed);
-            let thread = HOOK_THREAD.load(Ordering::Relaxed);
-            if thread != 0 {
-                unsafe { PostThreadMessageW(thread, WM_APP_MOUSE_HOOK, 0, 0) };
-            }
+            post(WM_APP_MOUSE_HOOK);
+        }
+    }
+
+    /// Ask the hook thread to do something.
+    fn post(msg: u32) {
+        let thread = HOOK_THREAD.load(Ordering::Relaxed);
+        if thread != 0 {
+            unsafe { PostThreadMessageW(thread, msg, 0, 0) };
         }
     }
 
@@ -2137,24 +2142,74 @@ mod hooks {
     const WM_APP_REHOOK: u32 = 0x8000 + 1;
     /// Install or remove the mouse hook to match MOUSE_OFF (game mode).
     const WM_APP_MOUSE_HOOK: u32 = 0x8000 + 2;
+    /// Put our tiny window in front of an administrator's, or take it away again.
+    const WM_APP_TAKE_FOCUS: u32 = 0x8000 + 3;
+    const WM_APP_GIVE_FOCUS: u32 = 0x8000 + 4;
     /// Game mode: the mouse hook is removed, so games get untouched input.
     static MOUSE_OFF: AtomicBool = AtomicBool::new(false);
     static HOOK_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-    /// Windows saw recent input that our hooks never got: they were removed.
-    pub fn look_lost() -> bool {
-        if MOUSE_OFF.load(Ordering::Relaxed) {
-            return false; // game mode: mouse input never reaches us, on purpose
-        }
+    /// Windows saw recent input that our hooks never got. Only a hint: a game
+    /// controller counts as input too, and so does a key pressed this instant.
+    fn look_lost() -> bool {
         let last_hook = LAST_HOOK_TICK.load(Ordering::Relaxed);
-        if last_hook == 0 {
-            return false;
+        if last_hook == 0 || MOUSE_OFF.load(Ordering::Relaxed) {
+            return false; // game mode: mouse input never reaches us, on purpose
         }
         let input = last_input_tick();
         let now = unsafe { GetTickCount() };
-        let recent_input = now.wrapping_sub(input) < 3000;
-        let missed = input.wrapping_sub(last_hook) as i32 > 1500;
-        recent_input && missed
+        now.wrapping_sub(input) < 3000 && input.wrapping_sub(last_hook) as i32 > 1500
+    }
+
+    /// Make sure this computer's keys and mouse reach us (from the watchdog,
+    /// every second and whenever the mouse leaves). While the mouse is away
+    /// that's tested for as long as the user is typing or moving it; at home,
+    /// only when something looks wrong. What can't be put right brings the
+    /// mouse home, where typing can at least be seen.
+    pub fn check_input(s: &Shared, thread_id: usize) {
+        static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
+        static LAST_DUMP: AtomicU64 = AtomicU64::new(0);
+        let away = lk(&s.core).is_remote();
+        let due = if away { input_check::used_since_last_test() } else { look_lost() && now_ms() > QUIET_UNTIL.load(Ordering::Relaxed) };
+        if !due {
+            return;
+        }
+        let seen = loss_report();
+        let (health, tried) = input_check::heal(
+            away,
+            || input_check::test(!MOUSE_OFF.load(Ordering::Relaxed)),
+            |r| {
+                match r {
+                    Remedy::Reinstall => reinstall(thread_id),
+                    Remedy::TakeFocus => post(WM_APP_TAKE_FOCUS),
+                    Remedy::GiveUp => {}
+                }
+                thread::sleep(Duration::from_millis(120)); // the hook thread's turn
+            },
+        );
+        LAST_HOOK_TICK.store(unsafe { GetTickCount() }, Ordering::Relaxed);
+        if tried.is_empty() {
+            return; // all is well
+        }
+        if health.ok() {
+            log::info!("input wasn't reaching Edgehop; fixed ({tried:?}). {seen}");
+            return;
+        }
+        // Not worth repeating every second while that window stays in front.
+        QUIET_UNTIL.store(now_ms() + 60_000, Ordering::Relaxed);
+        let (front, system_screen) = foreground_admin();
+        if away {
+            let mut core = lk(&s.core);
+            core.capture_lost(&format!("{health:?} after {tried:?}. {seen}"), &input_check::explain(front.as_deref(), system_screen));
+        } else if front.is_some() || system_screen {
+            log::info!("Windows hides input from Edgehop while the window in front is there. {seen}");
+        } else {
+            log::warn!("input isn't reaching Edgehop ({health:?}) and couldn't be put right. {seen}");
+            let last = LAST_DUMP.swap(now_ms(), Ordering::Relaxed);
+            if now_ms().saturating_sub(last) > 300_000 {
+                let _ = thread::Builder::new().name("flight-dump".into()).spawn(|| crate::flight::log_dump("input isn't reaching Edgehop"));
+            }
+        }
     }
 
     /// What the watchdog saw when it decided the hooks were gone, for the log.
@@ -2205,6 +2260,10 @@ mod hooks {
         LAST_MOUSE_TICK.store(tick, Ordering::Relaxed);
         if code >= 0 {
             let ms = &*(l as *const MSLLHOOKSTRUCT);
+            if ms.dwExtraInfo == input_check::MARK {
+                input_check::saw_mouse();
+                return 1; // our own test: nobody else's business
+            }
             if ms.flags & LLMHF_INJECTED == 0 {
                 let start = std::time::Instant::now();
                 let block = catch_unwind(AssertUnwindSafe(|| handle_mouse(w as u32, ms))).unwrap_or(false);
@@ -2223,6 +2282,10 @@ mod hooks {
         LAST_KEY_TICK.store(tick, Ordering::Relaxed);
         if code >= 0 {
             let kb = &*(l as *const KBDLLHOOKSTRUCT);
+            if kb.dwExtraInfo == input_check::MARK {
+                input_check::saw_key();
+                return 1; // our own test: no program ever gets it
+            }
             if kb.flags & LLKHF_INJECTED == 0 {
                 let start = std::time::Instant::now();
                 let block = catch_unwind(AssertUnwindSafe(|| handle_key(w as u32, kb))).unwrap_or(false);
@@ -2266,11 +2329,22 @@ mod hooks {
                     if !mh.is_null() {
                         UnhookWindowsHookEx(mh);
                     }
-                    UnhookWindowsHookEx(kh);
+                    if !kh.is_null() {
+                        UnhookWindowsHookEx(kh);
+                    }
                     (mh, kh) = install();
                     if (mh.is_null() && !MOUSE_OFF.load(Ordering::Relaxed)) || kh.is_null() {
                         log::error!("reinstalling input hooks failed");
                     }
+                    continue;
+                }
+                if msg.message == WM_APP_TAKE_FOCUS {
+                    let (x, y) = park_spot();
+                    input_check::take_focus(x, y);
+                    continue;
+                }
+                if msg.message == WM_APP_GIVE_FOCUS {
+                    input_check::give_focus_back();
                     continue;
                 }
                 if msg.message == WM_APP_MOUSE_HOOK {
@@ -2285,6 +2359,8 @@ mod hooks {
                             log::error!("couldn't put the mouse hook back after game mode");
                         } else {
                             log::info!("mouse hook back");
+                            // It saw nothing meanwhile, on purpose: not a loss.
+                            LAST_HOOK_TICK.store(GetTickCount(), Ordering::Relaxed);
                         }
                     }
                     continue;
@@ -2697,10 +2773,10 @@ mod tests {
     #[test]
     fn losing_this_computers_input_while_away_brings_the_mouse_back() {
         let (mut core, rx, _) = setup(true);
-        assert!(!core.capture_lost(""), "nothing to do while the mouse is here");
+        assert!(!core.capture_lost("", "test"), "nothing to do while the mouse is here");
         core.on_mouse_move(500, 1079);
         assert_eq!(core.active, "surface");
-        assert!(core.capture_lost("test"));
+        assert!(core.capture_lost("test", "test"));
         assert_eq!(core.active, "pc");
         assert!(rx.try_iter().any(|m| matches!(m, ToClient::Leave)), "the Surface is told the mouse left");
     }
