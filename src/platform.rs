@@ -57,7 +57,11 @@ pub fn single_instance(restarting: bool) -> Option<InstanceGuard> {
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_ABANDONED: u32 = 0x80;
     unsafe {
-        let name = wide("Local\\Edgehop.Running");
+        // One per settings file: a copy with its own (a test) is another Edgehop.
+        let own = std::env::var_os("EDGEHOP_CONFIG")
+            .map(|p| format!(".{}", p.to_string_lossy().replace(['\\', '/', ':'], "_")))
+            .unwrap_or_default();
+        let name = wide(&format!("Local\\Edgehop.Running{own}"));
         let mutex = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
         if mutex.is_null() {
             return Some(InstanceGuard { _mutex: mutex }); // can't tell: run
@@ -190,15 +194,24 @@ pub fn show_window(app: &AppState) {
     #[cfg(windows)]
     unsafe {
         use crate::win32::*;
-        let title = wide(WINDOW_TITLE);
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !hwnd.is_null() {
+        if let Some(hwnd) = own_window(WINDOW_TITLE) {
             ShowWindow(hwnd, SW_SHOW);
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
         }
     }
     if let Some(ctx) = lk(&app.ctx).as_ref() {
+        // Wayland lets no program bring its own window forward: close it and
+        // open a new one, which does come up in front. Not if it already is.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            if !ctx.input(|i| i.focused) {
+                app.request_window();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint();
+            return;
+        }
         // Windows: also tell the window library it's visible again (it's applied
         // on the next frame, which the line above makes happen). It only acts
         // on changes to what it remembers, so without this, the next "hide"
@@ -221,9 +234,7 @@ pub fn hide_window(ctx: &egui::Context) {
         #[cfg(windows)]
         unsafe {
             use crate::win32::*;
-            let title = wide(WINDOW_TITLE);
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if !hwnd.is_null() {
+            if let Some(hwnd) = own_window(WINDOW_TITLE) {
                 ShowWindow(hwnd, SW_HIDE);
             }
         }
@@ -398,14 +409,17 @@ fn strip_ansi(line: &str) -> String {
 /// Monitors in desktop (logical) coordinates: KDE's kscreen-doctor, else xrandr.
 #[cfg(target_os = "linux")]
 fn linux_monitors() -> Vec<crate::layout::Monitor> {
-    if let Ok(out) = std::process::Command::new("kscreen-doctor").arg("-o").output() {
-        let v = parse_kscreen(&String::from_utf8_lossy(&out.stdout));
+    if !has_desktop() {
+        return Vec::new();
+    }
+    if let Some(out) = ask("kscreen-doctor", &["-o"]) {
+        let v = parse_kscreen(&out);
         if !v.is_empty() {
             return v;
         }
     }
-    if let Ok(out) = std::process::Command::new("xrandr").arg("--current").output() {
-        return parse_xrandr(&String::from_utf8_lossy(&out.stdout));
+    if let Some(out) = ask("xrandr", &["--current"]) {
+        return parse_xrandr(&out);
     }
     Vec::new()
 }
@@ -513,6 +527,96 @@ fn explorer_folder(hwnd: isize) -> Option<std::path::PathBuf> {
         .ok()?;
     let path = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     path.is_dir().then_some(path)
+}
+
+/// Which program is listening on this TCP port (Windows).
+pub fn port_owner(port: u16) -> Option<String> {
+    #[cfg(windows)]
+    return crate::win32::port_owner(port);
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        None
+    }
+}
+
+/// What a helper program prints, if it's done within three seconds.
+#[cfg(target_os = "linux")]
+pub fn ask(program: &str, args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = out.read_to_end(&mut s);
+        let _ = tx.send(s);
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(3));
+    if got.is_err() {
+        log::warn!("{program} didn't answer within 3 s; gave up on it");
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    got.ok().map(|s| String::from_utf8_lossy(&s).into_owned())
+}
+
+/// Is there a desktop to ask? Not for the login-screen service: the desktop's
+/// own tools only crash there.
+#[cfg(target_os = "linux")]
+pub fn has_desktop() -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+}
+
+/// The Wi-Fi network this computer is on, if it only connects once its user
+/// has signed in (the password is kept for that user alone). The login
+/// screen then has no network, and can't be reached from another computer.
+#[cfg(target_os = "linux")]
+pub fn wifi_waits_for_sign_in() -> Option<String> {
+    let active = ask("nmcli", &["-t", "-f", "UUID,TYPE,NAME", "connection", "show", "--active"])?;
+    let wifi = active.lines().find(|l| l.contains(":802-11-wireless:"))?;
+    let mut part = wifi.splitn(3, ':');
+    let (uuid, name) = (part.next()?, part.nth(1)?.replace("\\:", ":"));
+    let about = ask("nmcli", &["-t", "-f", "connection.permissions,802-11-wireless-security.psk-flags", "connection", "show", uuid])?;
+    waits_for_sign_in(&about).then_some(name)
+}
+
+#[cfg(target_os = "linux")]
+fn waits_for_sign_in(about: &str) -> bool {
+    about.lines().any(|l| match l.split_once(':') {
+        Some(("connection.permissions", who)) => !who.trim().is_empty(),
+        Some(("802-11-wireless-security.psk-flags", f)) => f.trim().starts_with(|c: char| matches!(c, '1'..='3')),
+        _ => false,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod wifi_tests {
+    #[test]
+    fn knows_a_network_that_waits_for_sign_in() {
+        let w = super::waits_for_sign_in;
+        assert!(w("connection.permissions:user\\:me\n802-11-wireless-security.psk-flags:1 (agent-owned)\n"));
+        assert!(w("connection.permissions:\n802-11-wireless-security.psk-flags:1\n"));
+        assert!(!w("connection.permissions:\n802-11-wireless-security.psk-flags:0 (none)\n"));
+        assert!(!w("connection.permissions:\n"));
+    }
+}
+
+/// Leave, now. Not through exit(): on Linux that runs the graphics driver's
+/// cleanup while other threads still use it, and can hang or crash there.
+pub fn exit_now(code: i32) -> ! {
+    crate::tray::remove_icon();
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }
 
 /// Undo a hidden cursor (startup, shutdown, crash).
@@ -783,5 +887,185 @@ fn local_datetime_parts() -> (u32, u32, u32, u32, u32, u32, u32) {
             tm.tm_sec as u32,
             now.subsec_millis(),
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files Windows keeps somewhere else.
+// ---------------------------------------------------------------------------
+
+/// Where `path` really is on disk, when that isn't `path`: see [`redirected`].
+pub fn where_really(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let file = std::fs::File::open(path).ok()?;
+    redirected(path, &file)
+}
+
+/// Where Windows really keeps `file` (opened as `asked`), when that isn't
+/// `asked`. A program started from inside a packaged app (the Microsoft Store
+/// kind, Claude's desktop app for one) gets its own copy of every AppData
+/// file it writes, in that app's folder, under the same name. A copy of
+/// Edgehop started there reads and writes those copies, and they quietly
+/// fall behind the real ones that the Edgehop started at sign-in uses.
+pub fn redirected(asked: &std::path::Path, file: &std::fs::File) -> Option<std::path::PathBuf> {
+    let real = real_path(file)?;
+    (!same_path(&asked.to_string_lossy(), &real.to_string_lossy())).then_some(real)
+}
+
+/// The name Windows has for an open file, after links, junctions and any
+/// redirection.
+#[cfg(windows)]
+fn real_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(file: crate::win32::HANDLE, path: *mut u16, len: u32, flags: u32) -> u32;
+    }
+    let mut buf = vec![0u16; 512];
+    loop {
+        // Flags 0: the full name, with a drive letter.
+        let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle() as _, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            return Some(without_verbatim(&String::from_utf16_lossy(&buf)).into());
+        }
+        buf.resize(n, 0); // too short: n is the length needed
+    }
+}
+
+#[cfg(not(windows))]
+fn real_path(_file: &std::fs::File) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// `\\?\C:\x` -> `C:\x`, `\\?\UNC\server\share` -> `\\server\share`.
+fn without_verbatim(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        name.strip_prefix(r"\\?\").unwrap_or(name).to_string()
+    }
+}
+
+/// The same file name, the way Windows compares them (any letter case,
+/// either slash).
+fn same_path(a: &str, b: &str) -> bool {
+    let norm = |p: &str| without_verbatim(&p.replace('/', "\\")).trim_end_matches('\\').to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// The packaged app whose folder `real` is in: "...\Packages\<app>\LocalCache\...".
+fn package_of(real: &std::path::Path) -> Option<String> {
+    let real = real.to_string_lossy();
+    let parts: Vec<&str> = real.split(['\\', '/']).collect();
+    parts
+        .windows(3)
+        .find(|w| w[0].eq_ignore_ascii_case("Packages") && w[2].eq_ignore_ascii_case("LocalCache"))
+        .map(|w| w[1].to_string())
+}
+
+/// Edgehop's own files that Windows keeps somewhere else for this copy:
+/// (whether it's a packaged app's copy, a line saying so).
+pub fn redirect_notes() -> Vec<(bool, String)> {
+    [("log", crate::state::log_path()), ("settings file", crate::config::Config::path())]
+        .into_iter()
+        .filter_map(|(what, path)| {
+            let real = where_really(&path)?;
+            Some((package_of(&real).is_some(), redirect_note(what, &path, &real)))
+        })
+        .collect()
+}
+
+/// One line about a file (`what`: "log", "settings file") that Windows keeps
+/// at `real` for this copy of Edgehop instead of at `asked`.
+pub fn redirect_note(what: &str, asked: &std::path::Path, real: &std::path::Path) -> String {
+    match package_of(real) {
+        Some(package) => format!(
+            "this copy of Edgehop has its own {what}, {}: it was started from inside the app {} ({package}), and Windows \
+             gives programs started there their own copy of AppData files. Edgehop started from the Start menu or at \
+             sign-in uses {}, which this copy can't see",
+            real.display(),
+            package.split('_').next().unwrap_or(&package),
+            asked.display()
+        ),
+        None => format!("the {what} {} is really {}", asked.display(), real.display()),
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+    use std::path::Path;
+
+    const PACKAGED: &str =
+        r"C:\Users\me\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Local\edgehop\cache\edgehop.log";
+
+    #[test]
+    fn verbatim_prefixes_are_dropped() {
+        assert_eq!(without_verbatim(r"\\?\C:\Users\me\x.log"), r"C:\Users\me\x.log");
+        assert_eq!(without_verbatim(r"\\?\UNC\server\share\x.log"), r"\\server\share\x.log");
+        assert_eq!(without_verbatim(r"C:\x.log"), r"C:\x.log");
+    }
+
+    #[test]
+    fn paths_compare_as_windows_does() {
+        assert!(same_path(r"C:\Users\Me\AppData\Local\edgehop\cache\edgehop.log", r"\\?\c:\users\me\appdata\local\EDGEHOP\cache\edgehop.log"));
+        assert!(same_path(r"C:/Users/me/x.log", r"C:\Users\me\x.log"));
+        assert!(!same_path(r"C:\Users\me\AppData\Local\edgehop\cache\edgehop.log", PACKAGED));
+    }
+
+    #[test]
+    fn a_packaged_apps_copy_is_named() {
+        assert_eq!(package_of(Path::new(PACKAGED)).as_deref(), Some("Claude_pzs8sxrjxfjjc"));
+        assert_eq!(package_of(Path::new(r"C:\Users\me\AppData\Local\edgehop\cache\edgehop.log")), None);
+        // A folder that only happens to be called Packages.
+        assert_eq!(package_of(Path::new(r"D:\Packages\edgehop\edgehop.log")), None);
+        let note = redirect_note("log", Path::new(r"C:\Users\me\AppData\Local\edgehop\cache\edgehop.log"), Path::new(PACKAGED));
+        assert!(note.contains(PACKAGED) && note.contains(r"C:\Users\me\AppData\Local\edgehop\cache\edgehop.log"), "{note}");
+        assert!(note.contains("inside the app Claude (Claude_pzs8sxrjxfjjc)"), "{note}");
+    }
+
+    /// The temporary folder by its full name (it can be set with short
+    /// names, "RUNNER~1", which aren't what's meant here).
+    fn temp() -> std::path::PathBuf {
+        let t = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        without_verbatim(&t.to_string_lossy()).into()
+    }
+
+    #[test]
+    fn an_ordinary_file_is_where_it_was_opened() {
+        let dir = temp().join(format!("edgehop-redirect-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plain.log");
+        std::fs::write(&path, "x").unwrap();
+        assert_eq!(where_really(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file reached through a junction is really somewhere else: the same
+    /// thing Windows does to a packaged app's AppData, without the app.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_somewhere_else_is_found() {
+        let dir = temp().join(format!("edgehop-junction-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("real");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("edgehop.log"), "x").unwrap();
+        let link = dir.join("seen");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(made, "couldn't make a junction for the test");
+        let real = where_really(&link.join("edgehop.log")).expect("seen through the junction, it's somewhere else");
+        assert!(same_path(&real.to_string_lossy(), &target.join("edgehop.log").to_string_lossy()), "{}", real.display());
+        assert_eq!(where_really(&target.join("edgehop.log")), None);
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

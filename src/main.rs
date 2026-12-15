@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod autostart;
+mod clip_worker;
 mod clipboard;
 mod client;
 mod config;
@@ -12,6 +13,8 @@ mod flight;
 mod gui;
 mod icon;
 mod inject;
+#[cfg(windows)]
+mod input_check;
 #[cfg(target_os = "linux")]
 mod kde;
 #[cfg(target_os = "linux")]
@@ -23,6 +26,7 @@ mod mac_files;
 #[cfg(target_os = "linux")]
 mod login_screen;
 mod net;
+mod outgoing;
 mod platform;
 mod proto;
 mod recovery;
@@ -103,12 +107,23 @@ fn main() {
         }
     }
     // Where Edgehop keeps things, and whether it can write its log (diagnostics).
+    // Each says where it really is when Windows keeps it somewhere else: a
+    // copy started from inside a packaged app has its own (see platform.rs).
     if args.iter().any(|a| a == "--paths") {
         let log = state::log_path();
-        println!("settings: {}", config::Config::path().display());
+        let settings = config::Config::path();
+        println!("settings: {}", settings.display());
+        if let Some(real) = platform::where_really(&settings) {
+            println!("  note: {}", platform::redirect_note("settings file", &settings, &real));
+        }
         println!("log:      {}", log.display());
         match std::fs::OpenOptions::new().create(true).append(true).open(&log) {
-            Ok(_) => println!("log opens for writing: yes"),
+            Ok(f) => {
+                println!("log opens for writing: yes");
+                if let Some(real) = platform::redirected(&log, &f) {
+                    println!("  note: {}", platform::redirect_note("log", &log, &real));
+                }
+            }
             Err(e) => println!("log opens for writing: no ({e})"),
         }
         println!("working directory: {}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default());
@@ -175,6 +190,16 @@ fn main() {
         std::env::consts::OS,
         config::Config::path().display()
     );
+    // Started from inside a packaged app, this copy's log and settings aren't
+    // the ones the Edgehop started at sign-in uses, though they have the
+    // same names: say so first thing, where whoever reads this log looks.
+    for (packaged, note) in platform::redirect_notes() {
+        if packaged {
+            log::warn!("{note}");
+        } else {
+            log::info!("{note}");
+        }
+    }
     {
         let c = app.cfg();
         log::info!(
@@ -274,6 +299,17 @@ fn run_windows(app: &std::sync::Arc<state::AppState>, minimized: bool) {
     if !platform::CLOSE_TO_TRAY {
         if let Err(e) = gui::run(app.clone(), minimized) {
             log::error!("the window failed: {e}");
+            // Sharing doesn't need it. Try once more from the start, then
+            // carry on without.
+            if std::env::var_os("EDGEHOP_WINDOW_FAILED").is_none() {
+                std::env::set_var("EDGEHOP_WINDOW_FAILED", "1");
+                app.stop_engine();
+                recovery::restart_self("the window failed");
+            }
+            app.problem("Edgehop's window couldn't be opened. Sharing goes on without it");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
         }
         return;
     }
@@ -292,10 +328,15 @@ fn run_windows(app: &std::sync::Arc<state::AppState>, minimized: bool) {
         if open {
             // No tray to come back to: start minimized rather than invisible.
             if let Err(e) = gui::run(app.clone(), minimized && !app.tray_is_shown()) {
+                // Its connection to the desktop is gone for good (the desktop
+                // restarted, say): only a new process gets another.
                 log::error!("the window failed: {e}");
+                app.stop_engine();
+                recovery::restart_self("the window failed");
             }
         }
-        if !app.tray_is_shown() {
+        // Closed only to open anew, in front of everything else?
+        if !app.window_wanted() && !app.tray_is_shown() {
             return; // closing the window quits when there's no tray
         }
         app.wait_for_window_request();

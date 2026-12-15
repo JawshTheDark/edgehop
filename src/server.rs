@@ -15,7 +15,8 @@ use crate::state::{lk, AppState, ConnectedInfo, PairRequest};
 use std::collections::{HashMap, VecDeque};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use crate::outgoing::{self, Outgoing};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -84,37 +85,6 @@ pub enum FileJob {
     SendToClient { name: String, paths: Vec<String> },
 }
 
-/// Large messages (clipboard images) for one client, sent between input messages.
-pub struct Bulk {
-    q: Mutex<VecDeque<ToClient>>,
-    cv: Condvar,
-    closed: AtomicBool,
-}
-
-impl Bulk {
-    pub fn new() -> Arc<Bulk> {
-        Arc::new(Bulk { q: Mutex::new(VecDeque::new()), cv: Condvar::new(), closed: AtomicBool::new(false) })
-    }
-    /// Queue without waiting for room (rare, single large messages).
-    pub fn push_now(&self, m: ToClient) {
-        if !self.closed.load(Ordering::Relaxed) {
-            lk(&self.q).push_back(m);
-        }
-    }
-    fn pop(&self) -> Option<ToClient> {
-        let m = lk(&self.q).pop_front();
-        if m.is_some() {
-            self.cv.notify_all();
-        }
-        m
-    }
-    fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        lk(&self.q).clear();
-        self.cv.notify_all();
-    }
-}
-
 #[derive(Clone, Debug)]
 struct Pending {
     from: String,
@@ -131,8 +101,7 @@ struct Carry {
 
 pub struct Slot {
     pub id: u64,
-    pub tx: mpsc::Sender<ToClient>,
-    pub bulk: Arc<Bulk>,
+    pub tx: Outgoing<ToClient>,
     /// When we last heard anything from this client (`recovery::now_ms`).
     pub last_seen: Arc<AtomicU64>,
     pub w: i32,
@@ -172,6 +141,8 @@ pub struct Core {
     server_clip_gen: u64,
     pub clip_jobs: Option<mpsc::Sender<ClipJob>>,
     pub file_jobs: Option<mpsc::Sender<FileJob>>,
+    /// Wakes the watchdog, to check right away that input still reaches us.
+    pub check_input: Option<mpsc::Sender<()>>,
     left_local: bool,
     left_remote: bool,
     edge_pushes: u32,
@@ -255,6 +226,7 @@ impl Core {
             server_clip_gen: 0,
             clip_jobs: None,
             file_jobs: None,
+            check_input: None,
             left_local: false,
             left_remote: false,
             edge_pushes: 0,
@@ -425,7 +397,7 @@ impl Core {
 
     /// Send to a client; false if it isn't connected.
     pub fn send_to(&self, name: &str, msg: ToClient) -> bool {
-        self.clients.get(name).map_or(false, |s| s.tx.send(msg).is_ok())
+        self.clients.get(name).map_or(false, |s| s.tx.send(msg))
     }
 
     fn send(&self, name: &str, msg: ToClient) {
@@ -450,15 +422,13 @@ impl Core {
                 slot.clip_gen = gen;
                 log::debug!("clipboard -> {name}: {}", clip.describe());
                 match clip {
-                    Clip::Text { text } => {
-                        let _ = slot.tx.send(ToClient::Clipboard { text });
-                    }
-                    // Images can be megabytes: send them in the gaps between input.
-                    Clip::Image { png } => slot.bulk.push_now(ToClient::ClipboardImage { png }),
+                    // Any of these can be big: they go out in the gaps between input.
+                    Clip::Text { text } => slot.tx.send_big(ToClient::Clipboard { text }),
+                    Clip::Image { png } => slot.tx.send_big(ToClient::ClipboardImage { png }),
                     // Only the file list; the client pulls the contents itself.
                     Clip::Files { manifest } => {
                         if manifest.from != name {
-                            let _ = slot.tx.send(ToClient::ClipboardFiles { manifest });
+                            slot.tx.send_big(ToClient::ClipboardFiles { manifest });
                         }
                     }
                 }
@@ -911,13 +881,6 @@ impl Core {
     /// A key from a Windows keyboard hook.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn on_key(&mut self, vk: u32, scan: u32, extended: bool, down: bool) -> bool {
-        log::trace!(
-            "key vk={vk:#04x} scan={scan:#04x}{} {} -> {:?} on {}",
-            if extended { " ext" } else { "" },
-            if down { "down" } else { "up" },
-            crate::keymap::win_to_evdev(scan, extended, vk),
-            self.active
-        );
         if vk == VK_SCROLL {
             return self.on_evdev_key(KEY_SCROLLLOCK, down);
         }
@@ -968,7 +931,7 @@ impl Core {
         if !self.is_remote() {
             return false;
         }
-        log::trace!("key {code} {} on {}{}", if down { "down" } else { "up" }, self.active, if here { " (was pressed here)" } else { "" });
+        log::trace!("{} {} on {}{}", crate::proto::key_name(code), if down { "down" } else { "up" }, self.active, if here { " (was pressed here)" } else { "" });
         // A Mac sharing its keyboard: Command does what Ctrl does elsewhere.
         let code = if self.command_is_ctrl {
             match code {
@@ -1052,6 +1015,9 @@ impl Core {
             self.parked = false;
             if self.hide_cursor {
                 self.desk.set_cursor_visible(false);
+            }
+            if let Some(tx) = &self.check_input {
+                let _ = tx.send(());
             }
         }
         self.active = name.clone();
@@ -1144,9 +1110,6 @@ impl Core {
             if self.carry.as_ref().map_or(false, |c| c.from == name) {
                 self.carry = None;
             }
-            if let Some(s) = self.clients.get(name) {
-                s.bulk.close();
-            }
             if self.active == name {
                 self.go_home();
             }
@@ -1208,7 +1171,7 @@ impl Core {
     /// over a window that runs as administrator, like Task Manager, or one
     /// is in front). Nothing gets to the other computer any more, and this
     /// one's pointer moves about hidden: bring it back where it can be seen.
-    pub fn capture_lost(&mut self, seen: &str) -> bool {
+    pub fn capture_lost(&mut self, seen: &str, tell: &str) -> bool {
         if !self.is_remote() {
             return false;
         }
@@ -1218,10 +1181,7 @@ impl Core {
             self.me
         );
         if let Some(app) = &self.app {
-            app.set_status(
-                "The mouse came back here: Windows doesn't let Edgehop see the mouse over a window that runs as administrator",
-                true,
-            );
+            app.problem(tell);
         }
         self.go_home();
         true
@@ -1272,11 +1232,20 @@ impl ServerEngine {
                 loop {
                     match TcpListener::bind(("0.0.0.0", cfg.port)) {
                         Ok(l) => break l,
-                        Err(_) if tries < 20 => {
+                        Err(_) if tries < 8 => {
                             tries += 1;
                             thread::sleep(Duration::from_millis(250));
                         }
-                        Err(e) => return Err(format!("Can't listen on port {}: {e}", cfg.port)),
+                        Err(e) => {
+                            return Err(match crate::platform::port_owner(cfg.port) {
+                                Some(who) => format!(
+                                    "{who} is using port {}, which Edgehop needs (other keyboard-sharing programs use the \
+                                     same one). Close it, and Edgehop starts sharing by itself",
+                                    cfg.port
+                                ),
+                                None => format!("Can't listen on port {}: {e}. Trying again every few seconds", cfg.port),
+                            })
+                        }
                     }
                 }
             };
@@ -1300,6 +1269,8 @@ impl ServerEngine {
             core.clip_jobs = Some(clip_tx);
             let (file_tx, file_rx) = mpsc::channel::<FileJob>();
             core.file_jobs = Some(file_tx);
+            let (check_tx, check_rx) = mpsc::channel::<()>();
+            core.check_input = Some(check_tx);
             let shared = Arc::new(Shared {
                 app: app.clone(),
                 core: Mutex::new(core),
@@ -1365,7 +1336,6 @@ impl ServerEngine {
                                     log::debug!("clipboard unchanged since last read (seq {seq})");
                                     return;
                                 }
-                                ours = Some(seq);
                             }
                             let clip = if let Some(paths) = crate::clipboard::get_files() {
                                 if transfer::is_received(&paths) {
@@ -1394,11 +1364,18 @@ impl ServerEngine {
                                 }
                                 None => log::debug!("local clipboard: nothing to share"),
                             }
+                            // Only now: if another program held the clipboard, try again next time.
+                            #[cfg(windows)]
+                            if crate::win32::clipboard_is_free() {
+                                ours = Some(unsafe { crate::win32::GetClipboardSequenceNumber() });
+                            }
                         }
                         ClipJob::SetLocal(c) => {
                             log::debug!("updating local clipboard: {}", c.describe());
                             match c {
-                                Clip::Text { text } => crate::clipboard::set(&text),
+                                Clip::Text { text } => {
+                                    crate::clipboard::set(&text);
+                                }
                                 Clip::Image { png } => {
                                     if let Some(bytes) = files::unb64(&png) {
                                         crate::clipboard::set_image_png(&bytes);
@@ -1457,10 +1434,13 @@ impl ServerEngine {
             thread::Builder::new()
                 .name("watchdog".into())
                 .spawn(move || {
+                    #[cfg(not(windows))]
                     let mut last_rehook: Option<Instant> = None;
-                    let mut last_dump: Option<Instant> = None;
                     while !s.stop.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_secs(1));
+                        // Every second, or at once when the mouse has just left.
+                        let _ = check_rx.recv_timeout(Duration::from_secs(1));
+                        #[cfg(windows)]
+                        capture::check_input(&s, hook_thread);
                         let mons = crate::platform::monitor_rects();
                         // Asked before taking the lock the input hook waits on.
                         #[cfg(windows)]
@@ -1483,12 +1463,9 @@ impl ServerEngine {
                         core.set_monitors(mons);
                         core.ping_all();
                         core.check_responsive();
+                        #[cfg(not(windows))]
                         if core.is_remote() && capture::look_lost() {
-                            #[cfg(windows)]
-                            let seen = capture::loss_report();
-                            #[cfg(not(windows))]
-                            let seen = String::new();
-                            core.capture_lost(&seen);
+                            core.capture_lost("", "The mouse came back here: this computer's keyboard and mouse stopped reaching Edgehop");
                         }
                         #[cfg(windows)]
                         core.set_fullscreen_app(fullscreen);
@@ -1497,20 +1474,10 @@ impl ServerEngine {
                             core.no_buttons_down();
                         }
                         drop(core);
+                        #[cfg(not(windows))]
                         if capture::look_lost() && last_rehook.map_or(true, |t| t.elapsed() > Duration::from_secs(10)) {
-                            #[cfg(windows)]
-                            log::warn!("the system dropped our input capture; reinstalling it. {}", capture::loss_report());
-                            #[cfg(not(windows))]
                             log::warn!("the system dropped our input capture; reinstalling it");
                             capture::reinstall(hook_thread);
-                            // The minutes before matter: write out the flight recorder
-                            // (at most every 5 minutes, off this thread).
-                            if last_dump.map_or(true, |t: Instant| t.elapsed() > Duration::from_secs(300)) {
-                                last_dump = Some(Instant::now());
-                                let _ = thread::Builder::new()
-                                    .name("flight-dump".into())
-                                    .spawn(|| crate::flight::log_dump("input capture was dropped"));
-                            }
                             last_rehook = Some(Instant::now());
                         }
                     }
@@ -1562,6 +1529,7 @@ impl ServerEngine {
         // (they'd otherwise keep this engine's state alive for good).
         core.clip_jobs = None;
         core.file_jobs = None;
+        core.check_input = None;
     }
 }
 
@@ -1613,7 +1581,7 @@ fn handle_client(s: &Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
         log::debug!("{addr} opened a transfer connection for {id:#x}");
         return data_connection(s, tx, rx, &remote_key, id);
     }
-    let ToServer::Hello { name, width, height, os, .. } = first else {
+    let ToServer::Hello { name, width, height, os, version } = first else {
         return Err(std::io::Error::other("expected hello"));
     };
     log::debug!("hello from {addr}: name {name:?}, screen {width}x{height}, {os}");
@@ -1690,16 +1658,16 @@ fn handle_client(s: &Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
         }
     }
 
-    tx.send(&ToClient::Welcome { server_name: cfg.name.clone() })?;
+    tx.send(&ToClient::Welcome { server_name: cfg.name.clone(), version: PROTOCOL_VERSION })?;
     // Clients log as much as the server does (debug mode is set in one place).
     tx.send(&ToClient::SetLogLevel { level: crate::state::log_level_name() })?;
 
     let id = s.next_id.fetch_add(1, Ordering::Relaxed);
-    let (mtx, mrx) = mpsc::channel::<ToClient>();
+    let (mtx, queue) = outgoing::queue::<ToClient>();
+    mtx.peer_version(version);
     lk(&s.streams).insert(id, raw.try_clone()?);
-    let bulk = Bulk::new();
     let last_seen = Arc::new(AtomicU64::new(now_ms()));
-    let slot = Slot { id, tx: mtx, bulk: bulk.clone(), last_seen: last_seen.clone(), w: width, h: height, clip_gen: 0 };
+    let slot = Slot { id, tx: mtx, last_seen: last_seen.clone(), w: width, h: height, clip_gen: 0 };
     let replaced = lk(&s.core).add_client(&name, slot);
     let placed = lk(&s.core).ensure_placed(&name);
     if !placed.is_empty() {
@@ -1732,56 +1700,24 @@ fn handle_client(s: &Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
     log::info!("{name} connected from {addr} ({width}x{height})");
     app.set_status(format!("{} computer(s) connected", lk(&app.connected).len()), true);
 
-    // Writer thread: input first (coalescing mouse moves), file data in the gaps.
+    // Writer thread: input first, big things in parts in the gaps.
     let writer_stream = raw.try_clone()?;
-    let writer_bulk = bulk.clone();
-    thread::spawn(move || {
-        let mut held: Option<ToClient> = None;
-        loop {
-            let next = match held.take() {
-                Some(m) => Some(m),
-                None => match mrx.try_recv() {
-                    Ok(m) => Some(m),
-                    Err(mpsc::TryRecvError::Empty) => None,
-                    Err(mpsc::TryRecvError::Disconnected) => break,
-                },
-            };
-            let mut msg = match next {
-                Some(m) => m,
-                None => match writer_bulk.pop() {
-                    Some(chunk) => chunk,
-                    None => match mrx.recv_timeout(Duration::from_millis(25)) {
-                        Ok(m) => m,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    },
-                },
-            };
-            if matches!(msg, ToClient::Move { .. }) {
-                while let Ok(next) = mrx.try_recv() {
-                    if matches!(next, ToClient::Move { .. }) {
-                        msg = next;
-                    } else {
-                        held = Some(next);
-                        break;
-                    }
-                }
-            }
-            if tx.send(&msg).is_err() {
-                let _ = writer_stream.shutdown(Shutdown::Both);
-                break;
-            }
-        }
-        writer_bulk.close();
-    });
+    thread::Builder::new().name("writer".into()).spawn(move || queue.run(tx, writer_stream))?;
 
     rx.set_read_timeout(Some(Duration::from_secs(12)))?;
+    let mut parts = outgoing::Assembler::default();
     let result = loop {
-        let msg = rx.recv::<ToServer>();
+        let mut msg = rx.recv::<ToServer>();
         if let Ok(m) = &msg {
             last_seen.store(now_ms(), Ordering::Relaxed);
             if !matches!(m, ToServer::Pong) {
-                log::trace!("<- {name}: {}", crate::proto::brief(m));
+                log::trace!("<- {name}: {}", m.brief());
+            }
+        }
+        if let Ok(ToServer::Part { id, last, data }) = &msg {
+            match parts.add(*id, *last, data) {
+                Some(whole) => msg = Ok(whole),
+                None => continue,
             }
         }
         match msg {
@@ -1925,7 +1861,7 @@ fn receive_clipboard_files(s: Arc<Shared>, m: Manifest) {
             }
             Err(e) => {
                 log::warn!("copying {} from {} failed: {e}", m.describe(), m.from);
-                app.set_status(format!("Copying files from {} failed: {e}", m.from), false);
+                app.set_status(format!("Copying files from {} failed: {e}", m.from), true);
             }
         }
     });
@@ -1941,8 +1877,11 @@ fn receive_drop(s: Arc<Shared>, m: Manifest) {
         let dest = folder.clone().unwrap_or_else(transfer::new_drop_dir);
         match fetch_from_client(&s, &m, &dest) {
             Ok(paths) => {
-                crate::clipboard::set_files(&paths);
-                transfer::mark_received(&paths);
+                // In a folder already: leave the clipboard alone.
+                if folder.is_none() {
+                    crate::clipboard::set_files(&paths);
+                    transfer::mark_received(&paths);
+                }
                 let msg = match &folder {
                     Some(dir) => format!("{} from {} dropped into {}", m.describe(), m.from, dir.display()),
                     None => format!("{} from {} is ready to paste", m.describe(), m.from),
@@ -1951,7 +1890,7 @@ fn receive_drop(s: Arc<Shared>, m: Manifest) {
             }
             Err(e) => {
                 log::warn!("receiving dropped files failed: {e}");
-                s.app.set_status(format!("Receiving files from {} failed: {e}", m.from), false);
+                s.app.set_status(format!("Receiving files from {} failed: {e}", m.from), true);
             }
         }
     });
@@ -1987,6 +1926,7 @@ pub mod capture;
 #[cfg(windows)]
 mod hooks {
     use super::*;
+    use crate::input_check::{self, Remedy};
     use crate::win32::*;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -2044,6 +1984,9 @@ mod hooks {
         fn captured(&mut self, remote: bool) {
             // One spot for the whole time away: movement is measured from it.
             self.park = remote.then(park_spot);
+            if !remote && input_check::focus_taken() {
+                post(WM_APP_GIVE_FOCUS);
+            }
         }
         fn set_cursor(&mut self, x: i32, y: i32) {
             unsafe {
@@ -2070,10 +2013,15 @@ mod hooks {
         }
         fn set_mouse_capture(&mut self, on: bool) {
             MOUSE_OFF.store(!on, Ordering::Relaxed);
-            let thread = HOOK_THREAD.load(Ordering::Relaxed);
-            if thread != 0 {
-                unsafe { PostThreadMessageW(thread, WM_APP_MOUSE_HOOK, 0, 0) };
-            }
+            post(WM_APP_MOUSE_HOOK);
+        }
+    }
+
+    /// Ask the hook thread to do something.
+    fn post(msg: u32) {
+        let thread = HOOK_THREAD.load(Ordering::Relaxed);
+        if thread != 0 {
+            unsafe { PostThreadMessageW(thread, msg, 0, 0) };
         }
     }
 
@@ -2137,24 +2085,74 @@ mod hooks {
     const WM_APP_REHOOK: u32 = 0x8000 + 1;
     /// Install or remove the mouse hook to match MOUSE_OFF (game mode).
     const WM_APP_MOUSE_HOOK: u32 = 0x8000 + 2;
+    /// Put our tiny window in front of an administrator's, or take it away again.
+    const WM_APP_TAKE_FOCUS: u32 = 0x8000 + 3;
+    const WM_APP_GIVE_FOCUS: u32 = 0x8000 + 4;
     /// Game mode: the mouse hook is removed, so games get untouched input.
     static MOUSE_OFF: AtomicBool = AtomicBool::new(false);
     static HOOK_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-    /// Windows saw recent input that our hooks never got: they were removed.
-    pub fn look_lost() -> bool {
-        if MOUSE_OFF.load(Ordering::Relaxed) {
-            return false; // game mode: mouse input never reaches us, on purpose
-        }
+    /// Windows saw recent input that our hooks never got. Only a hint: a game
+    /// controller counts as input too, and so does a key pressed this instant.
+    fn look_lost() -> bool {
         let last_hook = LAST_HOOK_TICK.load(Ordering::Relaxed);
-        if last_hook == 0 {
-            return false;
+        if last_hook == 0 || MOUSE_OFF.load(Ordering::Relaxed) {
+            return false; // game mode: mouse input never reaches us, on purpose
         }
         let input = last_input_tick();
         let now = unsafe { GetTickCount() };
-        let recent_input = now.wrapping_sub(input) < 3000;
-        let missed = input.wrapping_sub(last_hook) as i32 > 1500;
-        recent_input && missed
+        now.wrapping_sub(input) < 3000 && input.wrapping_sub(last_hook) as i32 > 1500
+    }
+
+    /// Make sure this computer's keys and mouse reach us (from the watchdog,
+    /// every second and whenever the mouse leaves). While the mouse is away
+    /// that's tested for as long as the user is typing or moving it; at home,
+    /// only when something looks wrong. What can't be put right brings the
+    /// mouse home, where typing can at least be seen.
+    pub fn check_input(s: &Shared, thread_id: usize) {
+        static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
+        static LAST_DUMP: AtomicU64 = AtomicU64::new(0);
+        let away = lk(&s.core).is_remote();
+        let due = if away { input_check::used_since_last_test() } else { look_lost() && now_ms() > QUIET_UNTIL.load(Ordering::Relaxed) };
+        if !due {
+            return;
+        }
+        let seen = loss_report();
+        let (health, tried) = input_check::heal(
+            away,
+            || input_check::test(!MOUSE_OFF.load(Ordering::Relaxed)),
+            |r| {
+                match r {
+                    Remedy::Reinstall => reinstall(thread_id),
+                    Remedy::TakeFocus => post(WM_APP_TAKE_FOCUS),
+                    Remedy::GiveUp => {}
+                }
+                thread::sleep(Duration::from_millis(120)); // the hook thread's turn
+            },
+        );
+        LAST_HOOK_TICK.store(unsafe { GetTickCount() }, Ordering::Relaxed);
+        if tried.is_empty() {
+            return; // all is well
+        }
+        if health.ok() {
+            log::info!("input wasn't reaching Edgehop; fixed ({tried:?}). {seen}");
+            return;
+        }
+        // Not worth repeating every second while that window stays in front.
+        QUIET_UNTIL.store(now_ms() + 60_000, Ordering::Relaxed);
+        let (front, system_screen) = foreground_admin();
+        if away {
+            let mut core = lk(&s.core);
+            core.capture_lost(&format!("{health:?} after {tried:?}. {seen}"), &input_check::explain(front.as_deref(), system_screen));
+        } else if front.is_some() || system_screen {
+            log::info!("Windows hides input from Edgehop while the window in front is there. {seen}");
+        } else {
+            log::warn!("input isn't reaching Edgehop ({health:?}) and couldn't be put right. {seen}");
+            let last = LAST_DUMP.swap(now_ms(), Ordering::Relaxed);
+            if now_ms().saturating_sub(last) > 300_000 {
+                let _ = thread::Builder::new().name("flight-dump".into()).spawn(|| crate::flight::log_dump("input isn't reaching Edgehop"));
+            }
+        }
     }
 
     /// What the watchdog saw when it decided the hooks were gone, for the log.
@@ -2205,6 +2203,10 @@ mod hooks {
         LAST_MOUSE_TICK.store(tick, Ordering::Relaxed);
         if code >= 0 {
             let ms = &*(l as *const MSLLHOOKSTRUCT);
+            if ms.dwExtraInfo == input_check::MARK {
+                input_check::saw_mouse();
+                return 1; // our own test: nobody else's business
+            }
             if ms.flags & LLMHF_INJECTED == 0 {
                 let start = std::time::Instant::now();
                 let block = catch_unwind(AssertUnwindSafe(|| handle_mouse(w as u32, ms))).unwrap_or(false);
@@ -2223,6 +2225,10 @@ mod hooks {
         LAST_KEY_TICK.store(tick, Ordering::Relaxed);
         if code >= 0 {
             let kb = &*(l as *const KBDLLHOOKSTRUCT);
+            if kb.dwExtraInfo == input_check::MARK {
+                input_check::saw_key();
+                return 1; // our own test: no program ever gets it
+            }
             if kb.flags & LLKHF_INJECTED == 0 {
                 let start = std::time::Instant::now();
                 let block = catch_unwind(AssertUnwindSafe(|| handle_key(w as u32, kb))).unwrap_or(false);
@@ -2266,11 +2272,22 @@ mod hooks {
                     if !mh.is_null() {
                         UnhookWindowsHookEx(mh);
                     }
-                    UnhookWindowsHookEx(kh);
+                    if !kh.is_null() {
+                        UnhookWindowsHookEx(kh);
+                    }
                     (mh, kh) = install();
                     if (mh.is_null() && !MOUSE_OFF.load(Ordering::Relaxed)) || kh.is_null() {
                         log::error!("reinstalling input hooks failed");
                     }
+                    continue;
+                }
+                if msg.message == WM_APP_TAKE_FOCUS {
+                    let (x, y) = park_spot();
+                    input_check::take_focus(x, y);
+                    continue;
+                }
+                if msg.message == WM_APP_GIVE_FOCUS {
+                    input_check::give_focus_back();
                     continue;
                 }
                 if msg.message == WM_APP_MOUSE_HOOK {
@@ -2285,6 +2302,8 @@ mod hooks {
                             log::error!("couldn't put the mouse hook back after game mode");
                         } else {
                             log::info!("mouse hook back");
+                            // It saw nothing meanwhile, on purpose: not a loss.
+                            LAST_HOOK_TICK.store(GetTickCount(), Ordering::Relaxed);
                         }
                     }
                     continue;
@@ -2348,7 +2367,7 @@ mod tests {
     }
 
     /// The user's real setup with the Surface (1520x1014) below monitor 1.
-    fn setup(fit: bool) -> (Core, mpsc::Receiver<ToClient>, Arc<Mutex<(i32, i32)>>) {
+    fn setup(fit: bool) -> (Core, outgoing::Queue<ToClient>, Arc<Mutex<(i32, i32)>>) {
         let mut cfg = Config::default();
         cfg.name = "pc".into();
         let mons = user_monitors();
@@ -2357,12 +2376,12 @@ mod tests {
         cfg.screens = vec![ScreenPos { name: "surface".into(), x, y, scale, w: 1520, h: 1014, fit }];
         let cursor = Arc::new(Mutex::new((0, 0)));
         let mut core = Core::new(&cfg, Box::new(FakeDesk { mons, cursor: cursor.clone() }), None);
-        let (tx, rx) = mpsc::channel();
-        core.add_client("surface", Slot { id: 1, tx, bulk: Bulk::new(), last_seen: Arc::new(AtomicU64::new(now_ms())), w: 1520, h: 1014, clip_gen: 0 });
+        let (tx, rx) = outgoing::queue();
+        core.add_client("surface", Slot { id: 1, tx, last_seen: Arc::new(AtomicU64::new(now_ms())), w: 1520, h: 1014, clip_gen: 0 });
         (core, rx, cursor)
     }
 
-    fn enter_pos(rx: &mpsc::Receiver<ToClient>) -> (i32, i32) {
+    fn enter_pos(rx: &outgoing::Queue<ToClient>) -> (i32, i32) {
         for m in rx.try_iter() {
             if let ToClient::Enter { x, y } = m {
                 return (x, y);
@@ -2677,7 +2696,7 @@ mod tests {
         let (mut core, rx, _) = setup(true);
         core.local_clipboard(Clip::Text { text: "hello".into() });
         core.on_mouse_move(500, 1079);
-        assert!(rx.try_iter().any(|m| matches!(m, ToClient::Clipboard { ref text } if text == "hello")));
+        assert!(matches!(rx.pop_big(), Some(ToClient::Clipboard { ref text }) if text == "hello"));
     }
 
     #[test]
@@ -2686,8 +2705,8 @@ mod tests {
         cfg.name = "pc".into();
         let cursor = Arc::new(Mutex::new((0, 0)));
         let mut core = Core::new(&cfg, Box::new(FakeDesk { mons: user_monitors(), cursor }), None);
-        let (tx, _rx) = mpsc::channel();
-        core.add_client("surface", Slot { id: 1, tx, bulk: Bulk::new(), last_seen: Arc::new(AtomicU64::new(now_ms())), w: 1520, h: 1014, clip_gen: 0 });
+        let (tx, _rx) = outgoing::queue();
+        core.add_client("surface", Slot { id: 1, tx, last_seen: Arc::new(AtomicU64::new(now_ms())), w: 1520, h: 1014, clip_gen: 0 });
         let placed = core.ensure_placed("surface");
         assert_eq!(placed.len(), 1, "placed");
         assert_eq!((placed[0].x, placed[0].y), (0.0, 1080.0));
@@ -2697,17 +2716,17 @@ mod tests {
     #[test]
     fn losing_this_computers_input_while_away_brings_the_mouse_back() {
         let (mut core, rx, _) = setup(true);
-        assert!(!core.capture_lost(""), "nothing to do while the mouse is here");
+        assert!(!core.capture_lost("", "test"), "nothing to do while the mouse is here");
         core.on_mouse_move(500, 1079);
         assert_eq!(core.active, "surface");
-        assert!(core.capture_lost("test"));
+        assert!(core.capture_lost("test", "test"));
         assert_eq!(core.active, "pc");
         assert!(rx.try_iter().any(|m| matches!(m, ToClient::Leave)), "the Surface is told the mouse left");
     }
 
     /// A friend's setup: one monitor, "fedora" stretched below it, and
     /// "delacroix" attached to fedora's left edge (touching no monitor).
-    fn two_laptops() -> (Core, mpsc::Receiver<ToClient>, mpsc::Receiver<ToClient>) {
+    fn two_laptops() -> (Core, outgoing::Queue<ToClient>, outgoing::Queue<ToClient>) {
         use crate::layout::{attach, snap, Side};
         let mut cfg = Config::default();
         cfg.name = "pc".into();
@@ -2720,9 +2739,9 @@ mod tests {
         cfg.screens = vec![fedora, delacroix];
         let cursor = Arc::new(Mutex::new((0, 0)));
         let mut core = Core::new(&cfg, Box::new(FakeDesk { mons, cursor }), None);
-        let slot = |id, tx, w, h| Slot { id, tx, bulk: Bulk::new(), last_seen: Arc::new(AtomicU64::new(now_ms())), w, h, clip_gen: 0 };
-        let (ftx, frx) = mpsc::channel();
-        let (dtx, drx) = mpsc::channel();
+        let slot = |id, tx, w, h| Slot { id, tx, last_seen: Arc::new(AtomicU64::new(now_ms())), w, h, clip_gen: 0 };
+        let (ftx, frx) = outgoing::queue();
+        let (dtx, drx) = outgoing::queue();
         core.add_client("fedora", slot(1, ftx, 3072, 1920));
         core.add_client("delacroix", slot(2, dtx, 1408, 881));
         (core, frx, drx)
@@ -2978,7 +2997,74 @@ mod tests {
             !rx.try_iter().any(|m| matches!(m, ToClient::ClipboardImage { .. })),
             "images don't go down the input channel"
         );
-        let queued = core.clients["surface"].bulk.pop();
+        let queued = rx.pop_big();
         assert!(matches!(queued, Some(ToClient::ClipboardImage { ref png }) if png == "iVBORw0KGgo="));
+    }
+
+    /// Crossing with a screenshot on the clipboard, over a real connection
+    /// with its sender running: switching must never wait for the sending (the
+    /// input hook needs the same lock), and keys must overtake the picture.
+    #[test]
+    fn crossing_with_a_big_clipboard_never_holds_up_input() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let (key, _) = net::generate_keypair();
+            let mut c = net::connect_handshake(TcpStream::connect(at).unwrap(), &key).unwrap();
+            let (mut parts, mut got) = (outgoing::Assembler::default(), Vec::new());
+            loop {
+                let m = match c.rx.recv::<ToClient>().unwrap() {
+                    ToClient::Part { id, last, data } => match parts.add(id, last, &data) {
+                        Some(whole) => whole,
+                        None => continue,
+                    },
+                    m => m,
+                };
+                got.push(m);
+                // Leave is small and may overtake the picture: wait for both.
+                let has = |f: fn(&ToClient) -> bool| got.iter().any(f);
+                if has(|m| matches!(m, ToClient::Leave)) && has(|m| matches!(m, ToClient::ClipboardImage { .. })) {
+                    return got;
+                }
+            }
+        });
+        let (key, _) = net::generate_keypair();
+        let (stream, _) = listener.accept().unwrap();
+        let raw = stream.try_clone().unwrap();
+        let h = net::accept_handshake(stream, &key).unwrap();
+        let (mut core, _rx, _) = setup(true);
+        let (tx, queue) = outgoing::queue();
+        tx.peer_version(PROTOCOL_VERSION);
+        core.add_client("surface", Slot { id: 2, tx, last_seen: Arc::new(AtomicU64::new(now_ms())), w: 1520, h: 1014, clip_gen: 0 });
+        thread::spawn(move || queue.run(h.tx, raw));
+        thread::sleep(Duration::from_millis(100)); // the sender is waiting for work
+        let png = "iVBORw0KGgo".repeat(700_000); // 7.7 MB
+        let mut worst = Duration::ZERO;
+        let mut timed = |f: &mut dyn FnMut(&mut Core)| {
+            let start = Instant::now();
+            f(&mut core);
+            worst = worst.max(start.elapsed());
+        };
+        timed(&mut |c| {
+            c.on_mouse_move(500, 1079);
+        });
+        // The clipboard is read on another thread, and is ready just after.
+        timed(&mut |c| c.local_clipboard(Clip::Image { png: png.clone() }));
+        for _ in 0..50 {
+            timed(&mut |c| {
+                c.on_evdev_key(30, true);
+                c.on_evdev_key(30, false);
+            });
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Generous, for a busy test machine: the freeze this is about took seconds.
+        assert!(worst < Duration::from_millis(250), "switching was held up for {worst:?}");
+        core.send("surface", ToClient::Leave);
+        let got = client.join().unwrap();
+        let keys = got.iter().filter(|m| matches!(m, ToClient::Key { .. })).count();
+        assert_eq!(keys, 100, "every key arrives");
+        let picture = got.iter().position(|m| matches!(m, ToClient::ClipboardImage { png: p } if *p == png)).expect("the picture arrives whole");
+        let first_key = got.iter().position(|m| matches!(m, ToClient::Key { .. })).unwrap();
+        assert!(first_key < picture, "keys don't wait for the picture");
     }
 }

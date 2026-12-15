@@ -154,7 +154,8 @@ pub fn outbox() -> &'static Outbox {
 
 /// Answer piece requests on one data connection until the receiver is done.
 pub fn serve(tx: &mut FrameSender, rx: &mut FrameReceiver, offered: &Offered) -> io::Result<u64> {
-    let mut open: HashMap<u32, File> = HashMap::new();
+    // Only the file being read: a folder can hold more than a program may open.
+    let mut open: Option<(u32, File)> = None;
     let mut req = Vec::with_capacity(16);
     let mut buf = Vec::new();
     let mut sent = 0u64;
@@ -170,10 +171,10 @@ pub fn serve(tx: &mut FrameSender, rx: &mut FrameReceiver, offered: &Offered) ->
         if entry.dir || len as u64 > PIECE || off.saturating_add(len as u64) > entry.size {
             return Err(io::Error::other("bad piece request"));
         }
-        if !open.contains_key(&fi) {
-            open.insert(fi, File::open(&offered.paths[fi as usize])?);
+        if open.as_ref().map(|o| o.0) != Some(fi) {
+            open = Some((fi, File::open(&offered.paths[fi as usize])?));
         }
-        let f = open.get_mut(&fi).unwrap();
+        let f = &mut open.as_mut().unwrap().1;
         f.seek(SeekFrom::Start(off))?;
         buf.resize(len, 0);
         f.read_exact(&mut buf)?;
@@ -285,7 +286,7 @@ fn fetch_into(
         for (mut tx, mut rx) in conns {
             let (queue, targets, last_err) = (&queue, &targets, &last_err);
             scope.spawn(move || {
-                let mut open: HashMap<u32, File> = HashMap::new();
+                let mut open: Option<(u32, File)> = None;
                 let mut buf = Vec::new();
                 let (start, mut got, mut pieces) = (std::time::Instant::now(), 0u64, 0u32);
                 loop {
@@ -307,10 +308,10 @@ fn fetch_into(
                         req[12..16].copy_from_slice(&len.to_be_bytes());
                         tx.send_data(&req)?;
                         rx.recv_data(&mut buf, len as usize)?;
-                        if !open.contains_key(&fi) {
-                            open.insert(fi, OpenOptions::new().write(true).open(&targets[fi as usize])?);
+                        if open.as_ref().map(|o| o.0) != Some(fi) {
+                            open = Some((fi, OpenOptions::new().write(true).open(&targets[fi as usize])?));
                         }
-                        let f = open.get_mut(&fi).unwrap();
+                        let f = &mut open.as_mut().unwrap().1;
                         f.seek(SeekFrom::Start(off))?;
                         f.write_all(&buf)?;
                         Ok(())

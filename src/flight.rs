@@ -101,11 +101,32 @@ pub fn dump() -> String {
     out
 }
 
-/// Write the recorder to the log (something looked wrong).
+/// Write the recorder to a file of its own next to the log (something looked
+/// wrong). Not into the log: two thousand lines at a time pushed out the very
+/// lines that explain them.
 pub fn log_dump(reason: &str) {
-    log::warn!("{reason}: writing the input flight recorder to the log");
-    for line in dump().lines() {
-        log::warn!("  {line}");
+    const KEEP: usize = 5;
+    if cfg!(test) {
+        return; // not among the real logs of whoever runs the tests
+    }
+    let log = crate::state::log_path();
+    let Some(dir) = log.parent() else { return };
+    let stamp = crate::platform::local_datetime().replace([':', ' '], "-");
+    let path = dir.join(format!("edgehop-input-{stamp}.txt"));
+    match std::fs::write(&path, format!("{reason}\n{}", dump())) {
+        Ok(()) => log::warn!("{reason}: the input flight recorder is in {}", path.display()),
+        Err(e) => return log::warn!("{reason}; couldn't write the input flight recorder: {e}"),
+    }
+    let mut old: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("edgehop-input-")))
+        .collect();
+    old.sort();
+    for p in old.iter().rev().skip(KEEP) {
+        let _ = std::fs::remove_file(p);
     }
 }
 

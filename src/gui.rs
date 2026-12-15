@@ -215,12 +215,38 @@ pub fn run(app: Arc<AppState>, minimized: bool) -> eframe::Result<()> {
     if minimized && HIDE_TO_TRAY {
         vp = vp.with_visible(false);
     }
-    let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    let options = eframe::NativeOptions {
+        viewport: vp,
+        // Linux: a minimized or covered window is never asked to draw on
+        // Wayland, and waiting for that would freeze the window's thread.
+        vsync: !cfg!(target_os = "linux"),
+        ..Default::default()
+    };
     let a = app.clone();
     let result = eframe::run_native("edgehop", options, Box::new(move |cc| Ok(Box::new(Gui::new(cc, a, minimized)))));
     app.window_open.store(false, std::sync::atomic::Ordering::Relaxed);
     *lk(&app.ctx) = None;
+    #[cfg(target_os = "linux")]
+    really_close();
     result
+}
+
+/// On Wayland the window library only marks a closed window as closed; it's
+/// destroyed the next time the event loop runs, and ours has just ended. Until
+/// then the window stays on the screen, dead, and can keep the keyboard focus;
+/// closing it again has the desktop offer to kill Edgehop. So run the loop
+/// once more, with a window that's given up before it's ever shown.
+#[cfg(target_os = "linux")]
+fn really_close() {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return; // X11 windows go at once
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_app_id("edgehop").with_inner_size([1.0, 1.0]),
+        vsync: false,
+        ..Default::default()
+    };
+    let _ = eframe::run_native("edgehop", options, Box::new(|_| Err("only here to close the last window".into())));
 }
 
 /// Linux: the login-screen switch is waiting on the password prompt.
@@ -246,6 +272,8 @@ struct Gui {
     addr_edit: String,
     message: Option<String>,
     start_minimized: bool,
+    start_hidden: bool,
+    frames: u8,
     dragging: Option<ScreenPos>,
     confirm_forget: Option<String>,
     log_filter: log::Level,
@@ -271,17 +299,27 @@ impl Gui {
         // macOS: on the first frame, once the app is running.
         // The window is up: requests for it made while it was opening are answered.
         app.window_opened();
+        // Before anything is typed for another computer with this window in front.
+        #[cfg(windows)]
+        crate::input_check::stop_raw_input();
         let tray = if cfg!(windows) {
-            let mut tray = tray::create(app.clone());
             // Started hidden at sign-in, before Windows' notification area is
             // there to put the icon in: wait for it, or there'd be no window
-            // and no icon. Still none? Then show the window.
-            let mut tries = 0;
-            while tray.is_none() && minimized && tries < 30 {
+            // and no icon. Still none after a minute? Then show the window.
+            let start = std::time::Instant::now();
+            #[allow(unused_mut)]
+            let mut tray = None;
+            #[cfg(windows)]
+            loop {
+                if tray::taskbar_ready() {
+                    tray = tray::create(app.clone());
+                }
+                if tray.is_some() || !minimized || start.elapsed() > Duration::from_secs(60) {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(500));
-                tray = tray::create(app.clone());
-                tries += 1;
             }
+            let _ = start;
             if tray.is_none() && minimized {
                 log::warn!("no tray icon could be made; showing the window instead of starting hidden");
                 platform::show_window(&app);
@@ -307,6 +345,8 @@ impl Gui {
             addr_edit: cfg.server_address.clone(),
             message: None,
             start_minimized: minimized && !HIDE_TO_TRAY,
+            start_hidden: minimized && HIDE_TO_TRAY,
+            frames: 0,
             dragging: None,
             confirm_forget: None,
             log_filter: log::Level::Info,
@@ -353,6 +393,14 @@ impl eframe::App for Gui {
             self.start_minimized = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
+        // Windows: the library shows the window after its first frame, however
+        // it was asked to start.
+        if self.start_hidden && self.frames < 3 {
+            self.frames += 1;
+            if self.tray.is_some() {
+                platform::hide_window(ctx);
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -367,6 +415,7 @@ impl eframe::App for Gui {
             self.tab = Self::tabs_for(cfg.role)[0].0;
         }
         self.header(ctx, &cfg);
+        self.problem_line(ctx);
         self.pairing_dialog(ctx);
 
         egui::CentralPanel::default()
@@ -418,6 +467,7 @@ impl Gui {
                     let running = self.app.is_running();
                     let ok = *lk(&self.app.connected_ok);
                     let (color, label) = match (running, ok, cfg.role) {
+                        (false, _, _) if lk(&self.app.alert).is_some() => (WARN, "Can't share yet".to_string()),
                         (false, _, _) => (IDLE, "Stopped".to_string()),
                         (true, true, Role::Server) => {
                             let n = lk(&self.app.connected).len();
@@ -476,6 +526,27 @@ impl Gui {
                     }
                 });
                 ui.add_space(2.0);
+            });
+    }
+
+    /// What's wrong, if anything, on either kind of computer: across the top,
+    /// where it can't be missed.
+    fn problem_line(&self, ctx: &egui::Context) {
+        let alert = lk(&self.app.alert).clone().filter(|(_, at)| !self.app.is_running() || at.elapsed() < Duration::from_secs(900));
+        let Some((text, _)) = alert else { return };
+        let p = palette(ctx.style().visuals.dark_mode);
+        egui::TopBottomPanel::top("problem")
+            .frame(egui::Frame::new().fill(p.canvas).stroke(Stroke::new(1.0_f32, WARN)).inner_margin(Margin::symmetric(20, 8)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    dot(ui, WARN, 4.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            *lk(&self.app.alert) = None;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(&text).wrap()));
+                    });
+                });
             });
     }
 
@@ -963,6 +1034,22 @@ impl Gui {
         self.login_service.and_then(|(_, s)| s)
     }
 
+    /// The Wi-Fi network that keeps the login screen out of reach, looked up
+    /// off this thread now and then.
+    #[cfg(target_os = "linux")]
+    fn wifi_note(&self) -> Option<String> {
+        static FOUND: std::sync::Mutex<(Option<std::time::Instant>, Option<String>)> = std::sync::Mutex::new((None, None));
+        let mut f = lk(&FOUND);
+        if f.0.map_or(true, |at| at.elapsed() > Duration::from_secs(10)) {
+            f.0 = Some(std::time::Instant::now());
+            std::thread::spawn(|| {
+                let found = platform::wifi_waits_for_sign_in();
+                lk(&FOUND).1 = found;
+            });
+        }
+        f.1.clone()
+    }
+
     fn connection_tab(&mut self, ui: &mut egui::Ui, cfg: &Config) {
         let p = palette(ui.visuals().dark_mode);
         let status = lk(&self.app.status).clone();
@@ -1018,7 +1105,10 @@ impl Gui {
                     ui.label(RichText::new(format!("Paired with {} · key {}", t.name, net::fingerprint(&t.key))).small().color(p.muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Forget server").clicked() {
-                            self.app.update_config(|c| c.trusted_server = None);
+                            self.app.update_config(|c| {
+                                c.trusted_server = None;
+                                c.last_server_address = None;
+                            });
                             *lk(&self.app.key_mismatch) = None;
                             self.restart();
                         }
@@ -1324,6 +1414,18 @@ impl Gui {
                                 }
                             },
                         );
+                        if let (Some(true), Some(wifi)) = (state, self.wifi_note()) {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(format!("This can't work yet: the Wi-Fi network “{wifi}” only connects after you sign in.")).color(WARN));
+                            ui.label(
+                                RichText::new(
+                                    "In System Settings → Wi-Fi & Networking, choose that network. Under General \
+                                     configuration tick “All users may connect to this network”; under Wi-Fi Security \
+                                     enter the password again with “Store password for all users”. Then restart.",
+                                )
+                                .small(),
+                            );
+                        }
                     });
                     ui.add_space(10.0);
                 }
@@ -1551,7 +1653,7 @@ impl Gui {
                         }
                     },
                 );
-                row(ui, "Include every input event", "Very detailed (trace level). Only for mouse or keyboard problems.", |ui| {
+                row(ui, "Include every input event", "Very detailed. Notes that a key was pressed, never which letter. Detailed logs switch off after an hour.", |ui| {
                     let mut on = level == "trace";
                     if toggle(ui, &mut on).changed() {
                         self.app.set_log_level_everywhere(if on { "trace" } else { "debug" });

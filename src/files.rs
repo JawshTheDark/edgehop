@@ -56,6 +56,9 @@ pub fn safe_rel(rel: &str) -> Option<PathBuf> {
 
 /// Where received files go: a per-app cache folder (not /tmp, which may be RAM).
 pub fn received_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("EDGEHOP_CACHE") {
+        return PathBuf::from(dir).join("received");
+    }
     directories::ProjectDirs::from("", "", "edgehop")
         .map(|d| d.cache_dir().join("received"))
         .unwrap_or_else(|| std::env::temp_dir().join("edgehop-received"))

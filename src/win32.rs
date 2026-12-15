@@ -416,6 +416,15 @@ fn open_clipboard() -> bool {
     false
 }
 
+/// Can the clipboard be opened, or is another program holding on to it?
+pub fn clipboard_is_free() -> bool {
+    let free = open_clipboard();
+    if free {
+        unsafe { CloseClipboard() };
+    }
+    free
+}
+
 /// Files currently on the clipboard (what Explorer's Copy puts there).
 pub fn clipboard_files() -> Option<Vec<std::path::PathBuf>> {
     if !open_clipboard() {
@@ -732,18 +741,92 @@ pub fn foreground_description() -> String {
     }
 }
 
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn GetExtendedTcpTable(table: *mut c_void, size: *mut u32, order: i32, family: u32, class: u32, reserved: u32) -> u32;
+}
+
+/// The program listening on this TCP port.
+pub fn port_owner(port: u16) -> Option<String> {
+    const AF_INET: u32 = 2;
+    const OWNER_PID_LISTENER: u32 = 3;
+    let mut size = 0u32;
+    unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET, OWNER_PID_LISTENER, 0) };
+    // The table can grow between the two calls.
+    let mut table = vec![0u32; size as usize / 4 + 256];
+    size = (table.len() * 4) as u32;
+    if unsafe { GetExtendedTcpTable(table.as_mut_ptr() as *mut c_void, &mut size, 0, AF_INET, OWNER_PID_LISTENER, 0) } != 0 {
+        return None;
+    }
+    // A count, then rows of: state, address, port (network order), two remote fields, process.
+    let pid = table[1..].chunks_exact(6).take(table[0] as usize).find(|r| u16::from_be(r[2] as u16) == port)?[5];
+    Some(process_name(pid).unwrap_or_else(|| format!("Another program (process {pid})")))
+}
+
+/// "game.exe", for a process.
+fn process_name(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut name = [0u16; 520];
+        let mut len = name.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(process);
+        ok.then(|| {
+            let path = String::from_utf16_lossy(&name[..len as usize]);
+            path.rsplit('\\').next().unwrap_or(&path).to_string()
+        })
+    }
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn FindWindowExW(parent: HANDLE, after: HANDLE, class: *const u16, title: *const u16) -> HANDLE;
+}
+
+/// This process's own window with this title (another copy's may have it too).
+pub fn own_window(title: &str) -> Option<HANDLE> {
+    let title = wide(title);
+    let mut last = std::ptr::null_mut();
+    loop {
+        last = unsafe { FindWindowExW(std::ptr::null_mut(), last, std::ptr::null(), title.as_ptr()) };
+        if last.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(last, &mut pid) };
+        if pid == std::process::id() {
+            return Some(last);
+        }
+    }
+}
+
+/// The program in front, if it runs as administrator (its keyboard input is
+/// hidden from normal programs), and whether a system screen is up instead.
+pub fn foreground_admin() -> (Option<String>, bool) {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return (None, true);
+    }
+    let admin = elevated_window(hwnd);
+    (admin.then(|| foreground_program().unwrap_or_else(|| "a program running as administrator".into())), false)
+}
+
 /// Does the window at (x, y) belong to a program running as administrator
 /// (or one we aren't allowed to look at, which comes to the same)? Windows
 /// doesn't show a normal program's mouse hook the mouse while it's over one.
 /// Not for the input hook: finding the window can wait on that window.
 pub fn elevated_at(x: i32, y: i32) -> bool {
+    let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    !hwnd.is_null() && elevated_window(hwnd)
+}
+
+fn elevated_window(hwnd: HANDLE) -> bool {
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_ELEVATION: u32 = 20;
     unsafe {
-        let hwnd = WindowFromPoint(POINT { x, y });
-        if hwnd.is_null() {
-            return false;
-        }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -930,5 +1013,15 @@ mod foreground_tests {
         let d = super::foreground_description();
         println!("in front: {d}");
         assert!(!d.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    #[test]
+    fn names_the_program_on_a_port() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let who = super::port_owner(l.local_addr().unwrap().port()).expect("this very test is listening there");
+        assert!(who.to_lowercase().contains("edgehop"), "{who}");
     }
 }

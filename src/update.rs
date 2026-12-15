@@ -795,7 +795,7 @@ pub fn install(app: &Arc<AppState>) {
                     Ok(st) if st.success() => {
                         log::info!("the installer finished; the new version is starting");
                         crate::state::flush_logs();
-                        std::process::exit(0);
+                        crate::platform::exit_now(0);
                     }
                     other => {
                         let why = match other {
@@ -812,7 +812,7 @@ pub fn install(app: &Arc<AppState>) {
             Ok(Done::Quit) => {
                 app.stop_engine();
                 crate::state::flush_logs();
-                std::process::exit(0);
+                crate::platform::exit_now(0);
             }
             Ok(Done::Restart) => {
                 app.stop_engine();
@@ -943,6 +943,7 @@ fn notify_now(title: &str, body: &str) -> Result<(), String> {
     }
     #[link(name = "shell32")]
     extern "system" {
+        #[allow(clashing_extern_declarations)] // tray.rs needs fewer of its fields
         fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconData) -> i32;
     }
     #[link(name = "user32")]

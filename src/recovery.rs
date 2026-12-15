@@ -131,7 +131,7 @@ fn relaunch() -> ! {
         }
     }
     crate::state::flush_logs();
-    std::process::exit(75);
+    crate::platform::exit_now(75);
 }
 
 #[cfg(target_os = "linux")]

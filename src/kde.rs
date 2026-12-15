@@ -144,8 +144,17 @@ impl Kde {
             conn: Mutex::new(conn),
             replies: Mutex::new(rx),
             script,
-            away: Mutex::new(Away::default()),
+            away: Mutex::new(note_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| Away::recall(&s)).unwrap_or_default()),
         });
+        // Left over from an Edgehop that died while the mouse was away.
+        let leftover = {
+            let a = lk(&inner.away);
+            a.hid_pointer || !a.dimmed.is_empty()
+        };
+        if leftover {
+            log::info!("putting back the screen brightness and pointer from last time");
+            inner.back();
+        }
         // While away, keep the screen bright whenever media is playing.
         let weak: Weak<Inner> = Arc::downgrade(&inner);
         std::thread::Builder::new()
@@ -282,6 +291,7 @@ impl Inner {
                 dim(&conn, &mut st);
             }
         }
+        st.remember();
     }
 
     /// Called every couple of seconds: undim while media plays, dim again after.
@@ -298,6 +308,7 @@ impl Inner {
         } else if !playing && st.dimmed.is_empty() {
             dim(&conn, &mut st);
         }
+        st.remember();
     }
 
     /// The mouse is back: show the pointer, restore brightness.
@@ -312,6 +323,46 @@ impl Inner {
             st.hid_pointer = false;
         }
         undim(&conn, &mut st);
+        st.remember();
+    }
+}
+
+/// What "away" changed on this desktop, on disk for as long as it lasts: if
+/// Edgehop dies meanwhile, the next one puts it back (and doesn't take the
+/// dimmed level for the normal one).
+fn note_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("edgehop-away"))
+}
+
+impl Away {
+    fn remember(&self) {
+        let Some(path) = note_path() else { return };
+        if !self.hid_pointer && self.dimmed.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        let mut s = String::new();
+        if self.hid_pointer {
+            s.push_str("pointer\n");
+        }
+        for (name, level) in &self.dimmed {
+            s.push_str(&format!("dimmed {level} {name}\n"));
+        }
+        let _ = std::fs::write(path, s);
+    }
+
+    fn recall(s: &str) -> Away {
+        let mut a = Away::default();
+        for l in s.lines() {
+            if l == "pointer" {
+                a.hid_pointer = true;
+            } else if let Some((level, name)) = l.strip_prefix("dimmed ").and_then(|r| r.split_once(' ')) {
+                if let Ok(level) = level.parse() {
+                    a.dimmed.push((name.to_string(), level));
+                }
+            }
+        }
+        a
     }
 }
 
@@ -430,6 +481,13 @@ pub fn drop_folder(w: &WinInfo) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_what_to_put_back() {
+        let a = Away::recall("pointer\ndimmed 812 display0\nnonsense\n");
+        assert!(a.hid_pointer);
+        assert_eq!(a.dimmed, vec![("display0".to_string(), 812)]);
+    }
 
     #[test]
     fn dolphin_titles_resolve_to_folders() {

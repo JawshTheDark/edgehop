@@ -11,7 +11,16 @@ function Check($what, $ok) {
     if ($ok) { Write-Host "ok    $what" } else { Write-Host "FAIL  $what"; $script:failures += $what }
 }
 
+# Edgehop's log: every start writes "Edgehop <version> starting on windows".
+$log = Join-Path $env:LOCALAPPDATA 'edgehop\cache\edgehop.log'
+function Starts { if (Test-Path $log) { @(Select-String -Path $log -Pattern 'starting on windows').Count } else { 0 } }
+function WaitForStart($before, $seconds) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ((Starts) -le $before -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+}
+
 Write-Host "== Installing $($setup.Name) silently (desktop icon, start at sign-in)"
+$startsBefore = Starts
 $p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS="desktopicon,autostart"' -Wait -PassThru
 Check "installer exit code 0 (was $($p.ExitCode))" ($p.ExitCode -eq 0)
 Check 'edgehop.exe installed' (Test-Path $exe)
@@ -30,6 +39,26 @@ Check 'listed in Apps & Features' ($null -ne $uninstallKey)
 Start-Sleep -Seconds 3
 $running = Get-Process edgehop -ErrorAction SilentlyContinue
 Write-Host "info  Edgehop running after a silent install: $([bool]$running)"
+# The installer starts Edgehop as an update does (--minimized --restarting).
+# However long it stays up here (CI has no desktop to show it on), it must
+# have started its log: a sharing computer that doesn't log leaves nothing
+# to go on when something goes wrong.
+WaitForStart $startsBefore 30
+Check "the Edgehop the installer started wrote its start to edgehop.log (new starts: $((Starts) - $startsBefore))" ((Starts) -gt $startsBefore)
+# At sign-in, Task Scheduler starts it (only where the task can run: it
+# needs a signed-in desktop session, so this is for information).
+if (-not (Get-Process edgehop -ErrorAction SilentlyContinue)) {
+    $before = Starts
+    try {
+        Start-ScheduledTask -TaskName 'Edgehop'
+        WaitForStart $before 20
+        $result = '0x{0:X}' -f (Get-ScheduledTaskInfo -TaskName 'Edgehop').LastTaskResult
+        Write-Host "info  started by Task Scheduler (last result $result): new log starts: $((Starts) - $before)"
+    } catch {
+        Write-Host "info  couldn't start the sign-in task here: $_"
+    }
+}
+if (Test-Path $log) { Write-Host '-- end of edgehop.log:'; Get-Content $log -Tail 8 | ForEach-Object { Write-Host "   $_" } }
 
 Write-Host '== Updating from inside Edgehop to the newest published release (pretending to be 0.0.1)'
 # This part needs GitHub's API and the last release's files: a release build
@@ -38,8 +67,6 @@ $failuresBefore = $failures.Count
 try {
 $latest = (Invoke-RestMethod 'https://api.github.com/repos/JawshTheDark/edgehop/releases/latest' -Headers @{ 'User-Agent' = 'edgehop-ci' }).tag_name.TrimStart('v')
 # Edgehop's log: the installer should start Edgehop again after updating.
-$log = Join-Path $env:LOCALAPPDATA 'edgehop\cache\edgehop.log'
-function Starts { if (Test-Path $log) { @(Select-String -Path $log -Pattern 'starting on windows').Count } else { 0 } }
 $startsBefore = Starts
 $env:EDGEHOP_PRETEND_VERSION = '0.0.1'
 $p = Start-Process $exe -ArgumentList '--update' -PassThru

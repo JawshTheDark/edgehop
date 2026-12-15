@@ -55,6 +55,8 @@ pub struct AppState {
     pub config: Mutex<Config>,
     pub status: Mutex<String>,
     pub connected_ok: Mutex<bool>,
+    /// The latest problem the user was told about, and when.
+    pub alert: Mutex<Option<(String, std::time::Instant)>>,
     pub active_screen: Mutex<String>,
     pub connected: Mutex<Vec<ConnectedInfo>>,
     pub pending: Mutex<Vec<PairRequest>>,
@@ -68,6 +70,8 @@ pub struct AppState {
     pub logs: Mutex<VecDeque<LogLine>>,
     pub ctx: Mutex<Option<eframe::egui::Context>>,
     pub engine: Mutex<Option<Engine>>,
+    /// Counts starts and stops, so a retry knows if it's been overtaken.
+    starts: std::sync::atomic::AtomicU64,
     pub transfer: Mutex<Option<TransferStatus>>,
     /// Logs sent by other computers for a diagnostics report.
     pub remote_logs: Mutex<std::collections::HashMap<String, String>>,
@@ -89,6 +93,7 @@ impl AppState {
             config: Mutex::new(cfg),
             status: Mutex::new("Stopped".into()),
             connected_ok: Mutex::new(false),
+            alert: Mutex::new(None),
             active_screen: Mutex::new(String::new()),
             connected: Mutex::new(Vec::new()),
             pending: Mutex::new(Vec::new()),
@@ -100,6 +105,7 @@ impl AppState {
             logs: Mutex::new(VecDeque::new()),
             ctx: Mutex::new(None),
             engine: Mutex::new(None),
+            starts: Default::default(),
             transfer: Mutex::new(None),
             remote_logs: Mutex::new(std::collections::HashMap::new()),
             window_open: AtomicBool::new(false),
@@ -146,6 +152,12 @@ impl AppState {
         *g = false;
     }
 
+    /// Has the window been asked for, and not opened yet?
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn window_wanted(&self) -> bool {
+        *lk(&self.open_request.0)
+    }
+
     pub fn tray_is_shown(&self) -> bool {
         self.tray_shown.load(Ordering::Relaxed)
     }
@@ -165,6 +177,14 @@ impl AppState {
         *lk(&self.status) = s;
         *lk(&self.connected_ok) = ok;
         self.repaint();
+    }
+
+    /// Something the user has to know about now: in the window, and as a
+    /// notification for when the window isn't open. The connection is fine.
+    pub fn problem(&self, text: &str) {
+        self.set_status(text, true);
+        *lk(&self.alert) = Some((text.to_string(), std::time::Instant::now()));
+        crate::update::notify("Edgehop", text);
     }
 
     pub fn cfg(&self) -> Config {
@@ -194,16 +214,34 @@ impl AppState {
                 Ok(e) => Engine::Server(e),
                 Err(e) => {
                     log::error!("{e}");
-                    self.set_status(e, false);
+                    self.set_status(e.clone(), false);
+                    // Not for good: the other program may go away. Told once.
+                    if lk(&self.alert).as_ref().map(|a| &a.0) != Some(&e) {
+                        *lk(&self.alert) = Some((e.clone(), std::time::Instant::now()));
+                        crate::update::notify("Edgehop isn't sharing", &e);
+                    }
+                    let app = self.clone();
+                    let this = self.starts.load(Ordering::Relaxed);
+                    let _ = std::thread::Builder::new().name("retry".into()).spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        // Unless it was started or stopped by hand meanwhile.
+                        if app.starts.load(Ordering::Relaxed) == this && !app.is_running() {
+                            app.start_engine();
+                        }
+                    });
                     return;
                 }
             },
             Role::Client => Engine::Client(client::ClientEngine::start(self.clone())),
         };
+        if role == Role::Server {
+            *lk(&self.alert) = None; // whatever was wrong, it works now
+        }
         *lk(&self.engine) = Some(engine);
     }
 
     pub fn stop_engine(&self) {
+        self.starts.fetch_add(1, Ordering::Relaxed);
         let e = lk(&self.engine).take();
         if let Some(e) = e {
             e.stop();
@@ -247,9 +285,8 @@ impl AppState {
 
     /// Change the log level here (and, as the server, on every connected computer).
     pub fn set_log_level_everywhere(&self, level: &str) {
+        // For this run only, and an hour at most (see set_log_level).
         set_log_level(level);
-        let l = level.to_string();
-        self.update_config(|c| c.log_level = l);
         if let Some(Engine::Server(s)) = lk(&self.engine).as_ref() {
             s.broadcast(crate::proto::ToClient::SetLogLevel { level: level.to_string() });
         }
@@ -276,11 +313,17 @@ impl AppState {
     }
 
     pub fn quit(&self) -> ! {
+        log::info!("quitting");
+        // Whatever gets stuck below, "quit" means quit.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            crate::platform::exit_now(0);
+        });
         self.stop_engine();
         // A cursor hidden while the mouse was away must not stay hidden.
         crate::platform::restore_cursor();
         flush_logs();
-        std::process::exit(0);
+        crate::platform::exit_now(0);
     }
 }
 
@@ -290,6 +333,10 @@ impl AppState {
 
 static SINK: OnceLock<Arc<AppState>> = OnceLock::new();
 const ROTATE_AT: u64 = 8 * 1024 * 1024;
+/// Older files kept: edgehop.1.log (the latest) to edgehop.4.log.
+const KEEP_FILES: u32 = 4;
+/// Detailed logging is for reproducing a problem: it ends by itself.
+const DETAIL_FOR: std::time::Duration = std::time::Duration::from_secs(3600);
 const KEEP_IN_MEMORY: usize = 3000;
 
 /// One line in the in-app activity log.
@@ -299,13 +346,38 @@ pub struct LogLine {
     pub text: String,
 }
 
-/// edgehop.log next to the received-files cache; the previous one is kept as edgehop.1.log.
+/// edgehop.log next to the received-files cache; older ones are edgehop.1.log and so on.
 pub fn log_path() -> std::path::PathBuf {
     crate::files::received_root().with_file_name("edgehop.log")
 }
 
 pub fn previous_log_path() -> std::path::PathBuf {
-    log_path().with_file_name("edgehop.1.log")
+    older_log(1)
+}
+
+fn older_log(n: u32) -> std::path::PathBuf {
+    log_path().with_file_name(format!("edgehop.{n}.log"))
+}
+
+fn rotate() {
+    let _ = std::fs::remove_file(older_log(KEEP_FILES));
+    for n in (1..KEEP_FILES).rev() {
+        let _ = std::fs::rename(older_log(n), older_log(n + 1));
+    }
+    let _ = std::fs::rename(log_path(), older_log(1));
+}
+
+/// Before 0.6.3, detailed logs held every key typed, passwords included.
+/// Delete what those versions left, once.
+fn drop_old_logs() {
+    let done = log_path().with_file_name("logs-without-typing");
+    if done.exists() {
+        return;
+    }
+    for p in std::iter::once(log_path()).chain((1..=KEEP_FILES).map(older_log)) {
+        let _ = std::fs::remove_file(p);
+    }
+    let _ = std::fs::write(done, "Edgehop's logs from before 0.6.3 were deleted: they could hold what was typed.\n");
 }
 
 /// "error" | "warn" | "info" | "debug" | "trace" -> filter.
@@ -326,6 +398,20 @@ pub fn set_log_level(name: &str) {
         if log::max_level() != l {
             log::set_max_level(l);
             log::info!("log level is now {}", l.to_string().to_lowercase());
+            static CHANGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let this = CHANGE.fetch_add(1, Ordering::Relaxed) + 1;
+            if l > log::LevelFilter::Info {
+                let _ = std::thread::Builder::new().name("log-detail".into()).spawn(move || {
+                    std::thread::sleep(DETAIL_FOR);
+                    if CHANGE.load(Ordering::Relaxed) == this {
+                        log::info!("detailed logging has been on for an hour: switching it off");
+                        match SINK.get() {
+                            Some(app) => app.set_log_level_everywhere("info"),
+                            None => set_log_level("info"),
+                        }
+                    }
+                });
+            }
         }
     }
 }
@@ -413,6 +499,7 @@ pub fn flush_logs() {
 fn write_logs(rx: std::sync::mpsc::Receiver<LogMsg>, file: Option<std::fs::File>, mut size: u64) {
     use std::io::Write;
     let mut out = file.map(std::io::BufWriter::new);
+    let mut day = String::new();
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
         while batch.len() < 512 {
@@ -434,18 +521,29 @@ fn write_logs(rx: std::sync::mpsc::Receiver<LogMsg>, file: Option<std::fs::File>
             out = std::fs::OpenOptions::new().create(true).append(true).open(log_path()).ok().map(std::io::BufWriter::new);
         }
         let echo = echo_to_stderr();
+        let today = crate::platform::local_datetime()[..10].to_string();
+        if today != day && !lines.is_empty() {
+            if let (Some(w), false) = (out.as_mut(), day.is_empty()) {
+                let _ = writeln!(w, "---- {today} ----"); // the lines only have times
+            }
+            day = today;
+        }
         for l in &lines {
             if echo {
                 print_err(&l.text);
             }
             if size > ROTATE_AT {
-                // Keep one previous file; start a fresh one.
+                // Keep a few previous files; start a fresh one.
                 if let Some(mut w) = out.take() {
                     let _ = w.flush();
                 }
-                let _ = std::fs::rename(log_path(), previous_log_path());
+                rotate();
                 out = std::fs::OpenOptions::new().create(true).append(true).open(log_path()).ok().map(std::io::BufWriter::new);
                 size = 0;
+                // Every file says what wrote it, and from when its times are.
+                if let Some(w) = out.as_mut() {
+                    let _ = writeln!(w, "Edgehop {} on {}, continued {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, crate::platform::local_datetime());
+                }
             }
             if let Some(w) = out.as_mut() {
                 if writeln!(w, "{}", l.text).is_ok() {
@@ -505,6 +603,7 @@ pub fn init_logger(app: Arc<AppState>, args: &[String]) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    drop_old_logs();
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         Ok(f) => Some(f),

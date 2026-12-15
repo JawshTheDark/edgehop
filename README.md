@@ -175,14 +175,15 @@ version, settings (keys shortened to fingerprints), monitors, connections and
 recent logs from *every* connected computer: attach it to a bug report.
 It also holds each computer's **input flight recorder**: the last 2000 raw
 input events exactly as the OS reported them, and every switching decision.
-That's recorded all the time, so it's there even without debug logging. If the
+That's recorded all the time, so it's there even without debug logging. Neither
+it nor the log ever says which letters you typed or what you copied. If the
 pointer ever bounces between screens (6 switches in 3 seconds), Edgehop writes
 the recorder and the screen layout to the log on its own.
 **Include every input event** adds trace-level logging of each key and mouse
 push. From a terminal: `edgehop --debug` / `edgehop --trace`, or set
 `EDGEHOP_LOG=debug`. Logs live in `%LOCALAPPDATA%\edgehop\cache\edgehop.log`
-(Windows) and `~/.cache/edgehop/edgehop.log` (Linux); the previous file is
-kept as `edgehop.1.log`.
+(Windows) and `~/.cache/edgehop/edgehop.log` (Linux); older files are
+`edgehop.1.log` to `edgehop.4.log`. Detailed logging ends after an hour.
 
 To measure network transfer speed between two computers:
 `edgehop --bench-serve <big file>` on one, `edgehop --bench-fetch <its IP> 1 4 8` on the other.
@@ -199,9 +200,18 @@ its screenshots are in each run's *smoke-macos* artifact.
   *Address* on the client instead.
 - **Linux: "Can't open /dev/uinput"**: log out and in after installing; or run
   `sudo modprobe uinput && sudo setfacl -m u:$USER:rw /dev/uinput` for a quick test.
-- **Clipboard on Ubuntu Wayland** needs `wl-clipboard` (installed by the build script).
-- **Admin windows on Windows**: if the mouse won't leave while an elevated window
-  (Task Manager, an admin terminal) is focused, run Edgehop as administrator.
+- **Clipboard on Wayland**: works by itself on KDE and wlroots desktops. GNOME has
+  no protocol for it, so `wl-clipboard` is needed there.
+- **Admin windows on Windows**: Windows hides input meant for an elevated window
+  (Task Manager, an admin terminal) from Edgehop. While the mouse is away
+  Edgehop takes the keyboard over from one; if it can't, the mouse comes back
+  and Edgehop says which program is in front. Click another window, or run
+  Edgehop as administrator.
+- **Nothing works at the Linux login screen**: the Wi-Fi may only connect once
+  you've signed in. In the network's settings, allow all users to connect and
+  store its password for all users.
+- **Port in use**: Deskflow, Synergy, Barrier and Input Leap use the same port
+  (24800). Close the other one; Edgehop starts sharing by itself.
 - Ports: TCP **24800** (connections) and UDP **24801** (discovery).
 
 ## Self-healing

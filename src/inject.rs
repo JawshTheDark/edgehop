@@ -4,10 +4,12 @@ pub trait Injector: Send {
     /// Logical size of the desktop in pixels, reported to the server.
     fn screen_size(&self) -> (i32, i32);
     fn move_to(&mut self, x: i32, y: i32);
-    fn button(&mut self, button: u8, down: bool);
+    /// False if the system refused it.
+    fn button(&mut self, button: u8, down: bool) -> bool;
     /// Units of 1/120 notch; positive dy = away from the user (scroll up).
     fn wheel(&mut self, dx: i32, dy: i32);
-    fn key(&mut self, evdev_code: u16, down: bool);
+    /// False if the system refused it.
+    fn key(&mut self, evdev_code: u16, down: bool) -> bool;
     /// The client reported this size (an override, or the login-screen
     /// service's remembered size): map pointer positions to it.
     fn set_screen_size(&mut self, _w: i32, _h: i32) {}
@@ -218,16 +220,14 @@ pub mod linux {
             Ok(Device { fd })
         }
 
-        fn emit(&self, events: &[(u16, u16, i32)]) {
+        fn emit(&self, events: &[(u16, u16, i32)]) -> bool {
             let mut buf: Vec<InputEvent> = events
                 .iter()
                 .map(|&(t, c, v)| InputEvent { time: libc::timeval { tv_sec: 0, tv_usec: 0 }, type_: t, code: c, value: v })
                 .collect();
             buf.push(InputEvent { time: libc::timeval { tv_sec: 0, tv_usec: 0 }, type_: EV_SYN, code: 0, value: 0 });
             let bytes = buf.len() * std::mem::size_of::<InputEvent>();
-            unsafe {
-                libc::write(self.fd, buf.as_ptr() as *const libc::c_void, bytes);
-            }
+            unsafe { libc::write(self.fd, buf.as_ptr() as *const libc::c_void, bytes) == bytes as isize }
         }
     }
 
@@ -259,7 +259,7 @@ pub mod linux {
         }
         /// (type, code, value) events, followed by a sync.
         pub fn emit(&self, events: &[(u16, u16, i32)]) {
-            self.0.emit(events)
+            self.0.emit(events);
         }
     }
 
@@ -328,16 +328,16 @@ pub mod linux {
             let ay = (y.clamp(0, self.h - 1) as i64 * ABS_MAX as i64 / (self.h - 1).max(1) as i64) as i32;
             self.mouse.emit(&[(EV_ABS, ABS_X, ax), (EV_ABS, ABS_Y, ay)]);
         }
-        fn button(&mut self, button: u8, down: bool) {
+        fn button(&mut self, button: u8, down: bool) -> bool {
             let code = match button {
                 BTN_LEFT => 0x110,
                 BTN_RIGHT => 0x111,
                 BTN_MIDDLE => 0x112,
                 BTN_BACK => 0x113,
                 BTN_FORWARD => 0x114,
-                _ => return,
+                _ => return true,
             };
-            self.mouse.emit(&[(EV_KEY, code, down as i32)]);
+            self.mouse.emit(&[(EV_KEY, code, down as i32)])
         }
         fn wheel(&mut self, dx: i32, dy: i32) {
             let (nx, ny) = self.wheel.add(dx, dy);
@@ -358,19 +358,17 @@ pub mod linux {
                 self.mouse.emit(&ev);
             }
         }
-        fn key(&mut self, code: u16, down: bool) {
+        fn key(&mut self, code: u16, down: bool) -> bool {
             let code = super::key_fix(code);
-            if (1..=255).contains(&code) {
-                self.kbd.emit(&[(EV_KEY, code, down as i32)]);
-            }
+            !(1..=255).contains(&code) || self.kbd.emit(&[(EV_KEY, code, down as i32)])
         }
     }
 
     /// Logical desktop size. Only used to scale motion, so an estimate is fine.
     fn detect_screen() -> (i32, i32) {
         // KDE Plasma (Wayland or X11): logical geometry of every output, after scaling.
-        if let Ok(out) = std::process::Command::new("kscreen-doctor").arg("-o").output() {
-            let s = String::from_utf8_lossy(&out.stdout);
+        let desktop = crate::platform::has_desktop();
+        if let Some(s) = desktop.then(|| crate::platform::ask("kscreen-doctor", &["-o"])).flatten() {
             let (mut w, mut h) = (0i32, 0i32);
             for line in s.lines() {
                 // "\tGeometry: 0,0 1520x1014" (may contain ANSI color codes)
@@ -403,8 +401,7 @@ pub mod linux {
                 return (w, h);
             }
         }
-        if let Ok(out) = std::process::Command::new("xrandr").arg("--current").output() {
-            let s = String::from_utf8_lossy(&out.stdout);
+        if let Some(s) = desktop.then(|| crate::platform::ask("xrandr", &["--current"])).flatten() {
             // "Screen 0: minimum 16 x 16, current 2736 x 1824, maximum ..."
             if let Some(cur) = s.split("current ").nth(1) {
                 let mut it = cur.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty());
@@ -448,14 +445,12 @@ mod windows {
         pub fn new() -> Self {
             SendInputInjector
         }
-        fn mouse(&self, dx: i32, dy: i32, data: u32, flags: u32) {
+        fn mouse(&self, dx: i32, dy: i32, data: u32, flags: u32) -> bool {
             let input = INPUT {
                 type_: INPUT_MOUSE,
                 u: INPUT_U { mi: MOUSEINPUT { dx, dy, mouseData: data, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
             };
-            unsafe {
-                SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-            }
+            unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
         }
     }
 
@@ -470,7 +465,7 @@ mod windows {
             let ny = (y.clamp(0, h - 1) as i64 * 65535 / (h - 1).max(1) as i64) as i32;
             self.mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
         }
-        fn button(&mut self, button: u8, down: bool) {
+        fn button(&mut self, button: u8, down: bool) -> bool {
             let (flags, data) = match (button, down) {
                 (BTN_LEFT, true) => (MOUSEEVENTF_LEFTDOWN, 0),
                 (BTN_LEFT, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -480,9 +475,9 @@ mod windows {
                 (BTN_MIDDLE, false) => (MOUSEEVENTF_MIDDLEUP, 0),
                 (BTN_BACK, d) => (if d { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, 1),
                 (BTN_FORWARD, d) => (if d { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, 2),
-                _ => return,
+                _ => return true,
             };
-            self.mouse(0, 0, data, flags);
+            self.mouse(0, 0, data, flags)
         }
         fn wheel(&mut self, dx: i32, dy: i32) {
             if dy != 0 {
@@ -492,7 +487,7 @@ mod windows {
                 self.mouse(0, 0, dx as u32, MOUSEEVENTF_HWHEEL);
             }
         }
-        fn key(&mut self, code: u16, down: bool) {
+        fn key(&mut self, code: u16, down: bool) -> bool {
             let up = if down { 0 } else { KEYEVENTF_KEYUP };
             let ki = match evdev_to_win(code) {
                 Some(WinKey::Scan(s, ext)) => KEYBDINPUT {
@@ -503,12 +498,10 @@ mod windows {
                     dwExtraInfo: 0,
                 },
                 Some(WinKey::Vk(vk)) => KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: up, time: 0, dwExtraInfo: 0 },
-                None => return,
+                None => return true,
             };
             let input = INPUT { type_: INPUT_KEYBOARD, u: INPUT_U { ki } };
-            unsafe {
-                SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-            }
+            unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
         }
     }
 }
@@ -687,7 +680,7 @@ mod macos {
             self.post(e);
         }
 
-        fn button(&mut self, button: u8, down: bool) {
+        fn button(&mut self, button: u8, down: bool) -> bool {
             let (kind, btn) = match (button, down) {
                 (BTN_LEFT, true) => (LEFT_DOWN, 0),
                 (BTN_LEFT, false) => (LEFT_UP, 0),
@@ -696,7 +689,7 @@ mod macos {
                 (BTN_MIDDLE, d) => (if d { OTHER_DOWN } else { OTHER_UP }, 2),
                 (BTN_BACK, d) => (if d { OTHER_DOWN } else { OTHER_UP }, 3),
                 (BTN_FORWARD, d) => (if d { OTHER_DOWN } else { OTHER_UP }, 4),
-                _ => return,
+                _ => return true,
             };
             if (button as usize) < self.buttons.len() {
                 self.buttons[button as usize] = down;
@@ -713,6 +706,7 @@ mod macos {
                 unsafe { CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, self.last_click.2.max(1)) };
             }
             self.post(e);
+            !e.is_null()
         }
 
         fn wheel(&mut self, dx: i32, dy: i32) {
@@ -724,7 +718,7 @@ mod macos {
             }
         }
 
-        fn key(&mut self, code: u16, down: bool) {
+        fn key(&mut self, code: u16, down: bool) -> bool {
             let code = if super::ctrl_is_command() { super::swap_ctrl_meta(code) } else { code };
             // Modifiers carry the family flag (Shift...) and, like a real
             // keyboard, the left/right bit apps use to tell the two apart.
@@ -755,12 +749,13 @@ mod macos {
                     self.flags &= !family;
                 }
             }
-            let Some(k) = evdev_to_mac(code) else { return };
+            let Some(k) = evdev_to_mac(code) else { return true };
             let e = unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), k, down) };
             if !e.is_null() {
                 unsafe { CGEventSetFlags(e, self.flags) };
             }
             self.post(e);
+            !e.is_null()
         }
     }
 }

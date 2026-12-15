@@ -1,6 +1,6 @@
 [package]
 name = "edgehop"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2021"
 description = "Share one keyboard and mouse across every computer on your network"
 license = "MIT"
@@ -18,6 +18,12 @@ log = "0.4"
 base64 = "0.22"
 png = "0.17"
 sha2 = "0.10"
+if-addrs = "0.15"
+socket2 = "0.6"
+
+# Windows: the test that reproduces our window silencing our keyboard hook.
+[target.'cfg(windows)'.dev-dependencies]
+winit = "0.30"
 
 [build-dependencies]
 winresource = "0.1"
@@ -32,6 +38,7 @@ tray-icon = "0.19"
 objc2 = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+wl-clipboard-rs = "0.9.5"
 ksni = "0.2"
 dbus = "0.9"
 dbus-crossroads = "0.5"

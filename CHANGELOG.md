@@ -3,6 +3,92 @@
 Each release's section below becomes its notes on the
 [Releases page](https://github.com/JawshTheDark/edgehop/releases).
 
+## [0.6.3] - 2026-12-15
+
+### Typing on the other computer
+- **Typing works with Edgehop's own window in front.** On a sharing Windows
+  PC, keys went nowhere while Edgehop's window was the active one, and after
+  two seconds the mouse came back by itself. (The window library listened to
+  raw keyboard input, and Windows then stops calling the same program's
+  keyboard hook.)
+- **On KDE Plasma 6.5 and later, the clipboard no longer takes the keyboard
+  focus.** The `wl-paste` and `wl-copy` most systems have don't know the
+  clipboard protocol Plasma uses now. They opened an invisible window that
+  took the focus instead, at every crossing, and often hung. Edgehop now
+  uses the desktop's protocol itself.
+- **Edgehop checks that keys really reach it**, as the mouse leaves and while
+  you type, and puts it right if it can. With a program running as
+  administrator in front, it takes the keyboard over while the mouse is
+  away; where Windows doesn't allow that, the mouse comes back and Edgehop
+  says which program is in the way.
+- A big screenshot or text on the clipboard no longer holds up typing: it
+  goes across in small parts between the keys. A Wi-Fi hiccup no longer
+  leaves a key repeating.
+- The old clipboard of the other computer no longer overwrites what you just
+  copied, when a copy didn't get through.
+
+### Closing, quitting, restarting
+- **Linux: X closes the window.** On Wayland it stayed on the screen, dead,
+  and could keep the keyboard; KDE then offered to kill Edgehop.
+- **Linux: Quit in the tray quits.** With *Also work at the login screen* on,
+  that service took over within seconds, so the mouse still crossed. It now
+  acts only while the login screen is showing.
+- **Windows: one tray icon.** A slow sign-in left several, with menus that did
+  nothing, and each restart left another until the pointer passed over it.
+- *Open Edgehop* brings a minimized or covered window forward on Wayland, and
+  the Linux tray icon comes back if the desktop's message bus restarts.
+
+### Saying what's wrong
+- Problems show across the top of the window on both computers, and as a
+  notification. If another program has Edgehop's port (Deskflow and others
+  use the same one), Edgehop names it and starts sharing once it's closed.
+- Settings → Login screen says when this computer's Wi-Fi only connects after
+  you sign in, which keeps the login screen out of reach, and what to change.
+
+### Privacy
+- **Logs never hold what you type or copy.** With *Include every input event*
+  on they used to, passwords included. Detailed logging now also ends after
+  an hour and isn't remembered. **Logs from earlier versions are deleted**
+  the first time this version starts.
+
+### Also
+- Folders with thousands of files can be copied across; dropping files into a
+  folder no longer changes the clipboard; a failed copy isn't shown as a
+  lost connection.
+- A crash while the mouse was away no longer leaves the screen dim.
+- Four older logs are kept instead of one, and the input recorder's dumps go
+  to files of their own.
+- A settings file that can't be read for a moment no longer means starting
+  over without pairings.
+
+### Finding the server
+- **Works with a VPN on.** With a VPN such as Mullvad connected (and local
+  network sharing allowed), a computer that lost its connection couldn't
+  find the sharing computer again and said *Searching for …* until the VPN
+  was switched off. Linux sends the search's all-networks broadcast down
+  the VPN tunnel, where nothing answers. The search now also goes to each
+  local network's own broadcast address, which stays on that network.
+- **Asks where the server was last time.** A paired computer remembers the
+  sharing computer's address and asks there directly as well, so it finds it
+  even on networks that drop broadcasts. It still checks the answer comes
+  from the computer it paired with. *Forget server* forgets the address too.
+
+### Logs: the one you're looking at might not be Edgehop's
+- **Edgehop says when Windows keeps its log or settings somewhere else.**
+  Windows gives a program started from inside a packaged app (the Microsoft
+  Store kind, such as Claude's desktop app) its own private copy of each
+  AppData file it writes, under the same name. On one sharing computer,
+  test builds of Edgehop run from such an app left it with its own copy of
+  `edgehop.log` and of the settings. From then on, everything run from
+  inside that app, `edgehop --paths` included, saw those copies, which only
+  those test builds wrote to. So it looked as if Edgehop had stopped logging
+  after 0.3.0 (the last version run that way), when the Edgehop started at
+  sign-in had been writing the real log all along. Now `edgehop --paths`,
+  the first lines of the log and **Save diagnostics** say where Windows
+  really keeps each file, and why, whenever it isn't where Edgehop asked.
+- The Windows installer's test now checks that the Edgehop the installer
+  starts writes its start to `edgehop.log`.
+
 ## [0.6.2] - 2026-11-11
 
 ### Updating
