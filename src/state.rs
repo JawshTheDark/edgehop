@@ -149,6 +149,12 @@ impl AppState {
         *g = false;
     }
 
+    /// Has the window been asked for, and not opened yet?
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn window_wanted(&self) -> bool {
+        *lk(&self.open_request.0)
+    }
+
     pub fn tray_is_shown(&self) -> bool {
         self.tray_shown.load(Ordering::Relaxed)
     }
@@ -287,11 +293,17 @@ impl AppState {
     }
 
     pub fn quit(&self) -> ! {
+        log::info!("quitting");
+        // Whatever gets stuck below, "quit" means quit.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            crate::platform::exit_now(0);
+        });
         self.stop_engine();
         // A cursor hidden while the mouse was away must not stay hidden.
         crate::platform::restore_cursor();
         flush_logs();
-        std::process::exit(0);
+        crate::platform::exit_now(0);
     }
 }
 

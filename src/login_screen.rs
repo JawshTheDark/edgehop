@@ -4,8 +4,9 @@
 //!
 //! It borrows one user's Edgehop settings (read-only: same pairing, same
 //! name), only moves the pointer and types (no clipboard, no files, no
-//! window), and steps aside whenever a user's own Edgehop is running, so
-//! there's never more than one of them taking input.
+//! window), and only while the login screen is what's showing. Once someone
+//! has signed in it's up to them: their own Edgehop takes over, and if they
+//! quit that, nothing here may quietly carry on in its place.
 //!
 //! Whose settings: the user who switched it on (`edgehop --login-service on`,
 //! which Settings runs through pkexec, records that in /etc/edgehop). It runs
@@ -50,6 +51,8 @@ fn borrowed_settings(path: &Path) -> Option<Config> {
     cfg.clipboard = false; // the login screen has no clipboard to share
     cfg.autostart = false;
     cfg.check_updates = false;
+    // Whatever the user's own is set to: this one types their password.
+    cfg.log_level = "info".into();
     if cfg.screen_override.is_none() {
         // Before sign-in the desktop can't be asked for its (scaled) size.
         cfg.screen_override = cfg.last_screen;
@@ -83,6 +86,21 @@ fn find_settings(args: &[String], said: &mut bool) -> Option<PathBuf> {
         );
     }
     (found.len() == 1).then(|| found.remove(0))
+}
+
+/// Is someone signed in at this computer's screen? From systemd-logind's own
+/// records: which session has the screen, and whether it's a user's or a
+/// login screen's. None: can't tell.
+fn someone_signed_in() -> Option<bool> {
+    let seat = std::fs::read_to_string("/run/systemd/seats/seat0").ok()?;
+    let Some(session) = field(&seat, "ACTIVE") else { return Some(false) };
+    let session = std::fs::read_to_string(Path::new("/run/systemd/sessions").join(session)).ok()?;
+    Some(field(&session, "CLASS")?.starts_with("user"))
+}
+
+/// `NAME=value` in one of those records.
+fn field<'a>(record: &'a str, name: &str) -> Option<&'a str> {
+    record.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')).filter(|v| !v.is_empty())
 }
 
 /// A signed-in user's own Edgehop is running (any `edgehop` process that
@@ -146,10 +164,10 @@ pub fn run(args: &[String]) {
     let mut connected = false;
     let mut unpaired = false;
     loop {
-        let theirs = users_edgehop_running();
+        let theirs = someone_signed_in() == Some(true) || users_edgehop_running();
         crate::client::STAND_DOWN.store(theirs, Ordering::Relaxed);
         if theirs && connected {
-            log::info!("your own Edgehop is running; stepping aside");
+            log::info!("someone is signed in; stepping aside for their own Edgehop");
             app.stop_engine();
             connected = false;
         } else if !theirs && !connected {
@@ -158,7 +176,7 @@ pub fn run(args: &[String]) {
             match borrowed_settings(&path) {
                 Some(cfg) => {
                     unpaired = false;
-                    log::info!("nobody's Edgehop is running: connecting, so you can type into the login screen");
+                    log::info!("nobody is signed in: connecting, so you can type into the login screen");
                     *lk(&app.config) = cfg;
                     app.start_engine();
                     connected = true;
@@ -233,5 +251,18 @@ fn home_of(uid: u32) -> Option<PathBuf> {
         }
         let dir = std::ffi::CStr::from_ptr((*pw).pw_dir).to_bytes();
         Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_login_records() {
+        let seat = "# This is private data. Do not parse.\nIS_SEAT0=1\nACTIVE=3\nACTIVE_UID=1000\n";
+        assert_eq!(field(seat, "ACTIVE"), Some("3"));
+        assert_eq!(field("CLASS=greeter\n", "CLASS"), Some("greeter"));
+        assert_eq!(field("ACTIVE=\n", "ACTIVE"), None);
     }
 }

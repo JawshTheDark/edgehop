@@ -795,7 +795,7 @@ pub fn install(app: &Arc<AppState>) {
                     Ok(st) if st.success() => {
                         log::info!("the installer finished; the new version is starting");
                         crate::state::flush_logs();
-                        std::process::exit(0);
+                        crate::platform::exit_now(0);
                     }
                     other => {
                         let why = match other {
@@ -812,7 +812,7 @@ pub fn install(app: &Arc<AppState>) {
             Ok(Done::Quit) => {
                 app.stop_engine();
                 crate::state::flush_logs();
-                std::process::exit(0);
+                crate::platform::exit_now(0);
             }
             Ok(Done::Restart) => {
                 app.stop_engine();

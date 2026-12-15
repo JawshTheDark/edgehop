@@ -106,7 +106,7 @@ fn imp(enabled: bool, exe: &str) -> Result<(), String> {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         // Under systemd: as a user service, so it's restarted if it ever dies.
         let run = if std::path::Path::new("/run/systemd/system").exists() {
-            format!("systemd-run --user --collect --unit=edgehop -p Restart=on-failure -p RestartSec=2 \"{exe}\" --minimized")
+            format!("systemd-run --user --collect --unit=edgehop -p Restart=on-failure -p RestartSec=2 -p PartOf=graphical-session.target \"{exe}\" --minimized")
         } else {
             format!("\"{exe}\" --minimized")
         };

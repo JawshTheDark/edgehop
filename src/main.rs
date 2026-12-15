@@ -317,10 +317,15 @@ fn run_windows(app: &std::sync::Arc<state::AppState>, minimized: bool) {
         if open {
             // No tray to come back to: start minimized rather than invisible.
             if let Err(e) = gui::run(app.clone(), minimized && !app.tray_is_shown()) {
+                // Its connection to the desktop is gone for good (the desktop
+                // restarted, say): only a new process gets another.
                 log::error!("the window failed: {e}");
+                app.stop_engine();
+                recovery::restart_self("the window failed");
             }
         }
-        if !app.tray_is_shown() {
+        // Closed only to open anew, in front of everything else?
+        if !app.window_wanted() && !app.tray_is_shown() {
             return; // closing the window quits when there's no tray
         }
         app.wait_for_window_request();

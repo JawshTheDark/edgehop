@@ -215,12 +215,38 @@ pub fn run(app: Arc<AppState>, minimized: bool) -> eframe::Result<()> {
     if minimized && HIDE_TO_TRAY {
         vp = vp.with_visible(false);
     }
-    let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    let options = eframe::NativeOptions {
+        viewport: vp,
+        // Linux: a minimized or covered window is never asked to draw on
+        // Wayland, and waiting for that would freeze the window's thread.
+        vsync: !cfg!(target_os = "linux"),
+        ..Default::default()
+    };
     let a = app.clone();
     let result = eframe::run_native("edgehop", options, Box::new(move |cc| Ok(Box::new(Gui::new(cc, a, minimized)))));
     app.window_open.store(false, std::sync::atomic::Ordering::Relaxed);
     *lk(&app.ctx) = None;
+    #[cfg(target_os = "linux")]
+    really_close();
     result
+}
+
+/// On Wayland the window library only marks a closed window as closed; it's
+/// destroyed the next time the event loop runs, and ours has just ended. Until
+/// then the window stays on the screen, dead, and can keep the keyboard focus;
+/// closing it again has the desktop offer to kill Edgehop. So run the loop
+/// once more, with a window that's given up before it's ever shown.
+#[cfg(target_os = "linux")]
+fn really_close() {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return; // X11 windows go at once
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_app_id("edgehop").with_inner_size([1.0, 1.0]),
+        vsync: false,
+        ..Default::default()
+    };
+    let _ = eframe::run_native("edgehop", options, Box::new(|_| Err("only here to close the last window".into())));
 }
 
 /// Linux: the login-screen switch is waiting on the password prompt.
@@ -275,16 +301,23 @@ impl Gui {
         #[cfg(windows)]
         crate::input_check::stop_raw_input();
         let tray = if cfg!(windows) {
-            let mut tray = tray::create(app.clone());
             // Started hidden at sign-in, before Windows' notification area is
             // there to put the icon in: wait for it, or there'd be no window
-            // and no icon. Still none? Then show the window.
-            let mut tries = 0;
-            while tray.is_none() && minimized && tries < 30 {
+            // and no icon. Still none after a minute? Then show the window.
+            let start = std::time::Instant::now();
+            #[allow(unused_mut)]
+            let mut tray = None;
+            #[cfg(windows)]
+            loop {
+                if tray::taskbar_ready() {
+                    tray = tray::create(app.clone());
+                }
+                if tray.is_some() || !minimized || start.elapsed() > Duration::from_secs(60) {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(500));
-                tray = tray::create(app.clone());
-                tries += 1;
             }
+            let _ = start;
             if tray.is_none() && minimized {
                 log::warn!("no tray icon could be made; showing the window instead of starting hidden");
                 platform::show_window(&app);

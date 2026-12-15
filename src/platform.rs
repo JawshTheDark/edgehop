@@ -199,6 +199,17 @@ pub fn show_window(app: &AppState) {
         }
     }
     if let Some(ctx) = lk(&app.ctx).as_ref() {
+        // Wayland lets no program bring its own window forward: close it and
+        // open a new one, which does come up in front. Not if it already is.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            if !ctx.input(|i| i.focused) {
+                app.request_window();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint();
+            return;
+        }
         // Windows: also tell the window library it's visible again (it's applied
         // on the next frame, which the line above makes happen). It only acts
         // on changes to what it remembers, so without this, the next "hide"
@@ -513,6 +524,18 @@ fn explorer_folder(hwnd: isize) -> Option<std::path::PathBuf> {
         .ok()?;
     let path = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     path.is_dir().then_some(path)
+}
+
+/// Leave, now. Not through exit(): on Linux that runs the graphics driver's
+/// cleanup while other threads still use it, and can hang or crash there.
+pub fn exit_now(code: i32) -> ! {
+    crate::tray::remove_icon();
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }
 
 /// Undo a hidden cursor (startup, shutdown, crash).
