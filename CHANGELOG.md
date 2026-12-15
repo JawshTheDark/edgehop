@@ -3,7 +3,63 @@
 Each release's section below becomes its notes on the
 [Releases page](https://github.com/JawshTheDark/edgehop/releases).
 
-## [0.6.3] - 2026-11-13
+## [0.6.3] - 2026-12-15
+
+### Typing on the other computer
+- **Typing works with Edgehop's own window in front.** On a sharing Windows
+  PC, keys went nowhere while Edgehop's window was the active one, and after
+  two seconds the mouse came back by itself. (The window library listened to
+  raw keyboard input, and Windows then stops calling the same program's
+  keyboard hook.)
+- **On KDE Plasma 6.5 and later, the clipboard no longer takes the keyboard
+  focus.** The `wl-paste` and `wl-copy` most systems have don't know the
+  clipboard protocol Plasma uses now. They opened an invisible window that
+  took the focus instead, at every crossing, and often hung. Edgehop now
+  uses the desktop's protocol itself.
+- **Edgehop checks that keys really reach it**, as the mouse leaves and while
+  you type, and puts it right if it can. With a program running as
+  administrator in front, it takes the keyboard over while the mouse is
+  away; where Windows doesn't allow that, the mouse comes back and Edgehop
+  says which program is in the way.
+- A big screenshot or text on the clipboard no longer holds up typing: it
+  goes across in small parts between the keys. A Wi-Fi hiccup no longer
+  leaves a key repeating.
+- The old clipboard of the other computer no longer overwrites what you just
+  copied, when a copy didn't get through.
+
+### Closing, quitting, restarting
+- **Linux: X closes the window.** On Wayland it stayed on the screen, dead,
+  and could keep the keyboard; KDE then offered to kill Edgehop.
+- **Linux: Quit in the tray quits.** With *Also work at the login screen* on,
+  that service took over within seconds, so the mouse still crossed. It now
+  acts only while the login screen is showing.
+- **Windows: one tray icon.** A slow sign-in left several, with menus that did
+  nothing, and each restart left another until the pointer passed over it.
+- *Open Edgehop* brings a minimized or covered window forward on Wayland, and
+  the Linux tray icon comes back if the desktop's message bus restarts.
+
+### Saying what's wrong
+- Problems show across the top of the window on both computers, and as a
+  notification. If another program has Edgehop's port (Deskflow and others
+  use the same one), Edgehop names it and starts sharing once it's closed.
+- Settings → Login screen says when this computer's Wi-Fi only connects after
+  you sign in, which keeps the login screen out of reach, and what to change.
+
+### Privacy
+- **Logs never hold what you type or copy.** With *Include every input event*
+  on they used to, passwords included. Detailed logging now also ends after
+  an hour and isn't remembered. **Logs from earlier versions are deleted**
+  the first time this version starts.
+
+### Also
+- Folders with thousands of files can be copied across; dropping files into a
+  folder no longer changes the clipboard; a failed copy isn't shown as a
+  lost connection.
+- A crash while the mouse was away no longer leaves the screen dim.
+- Four older logs are kept instead of one, and the input recorder's dumps go
+  to files of their own.
+- A settings file that can't be read for a moment no longer means starting
+  over without pairings.
 
 ### Finding the server
 - **Works with a VPN on.** With a VPN such as Mullvad connected (and local
