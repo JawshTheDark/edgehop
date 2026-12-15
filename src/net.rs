@@ -9,7 +9,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use snow::{Builder, HandshakeState, StatelessTransportState};
 use std::io::{self, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -296,19 +296,66 @@ pub fn run_discovery_responder(stop: Arc<AtomicBool>, info: Announce) {
     }
 }
 
-/// Client side: broadcast and collect replies for `wait`.
-pub fn discover(wait: Duration) -> Vec<Discovered> {
+/// The broadcast address of a network, or None for one with no room for
+/// other computers (a /31 or /32, as VPN tunnels often have).
+fn broadcast_of(ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
+    let mask = u32::from(netmask);
+    (mask.count_ones() <= 30).then(|| Ipv4Addr::from(u32::from(ip) | !mask))
+}
+
+/// This computer's local networks, as (address, netmask): adapters that are
+/// up, not loopback and not point-to-point (a VPN tunnel has no neighbours).
+fn local_networks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else { return Vec::new() };
+    ifaces
+        .into_iter()
+        .filter(|i| !i.is_loopback() && !i.is_p2p() && i.oper_status != if_addrs::IfOperStatus::Down)
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(a) => Some((a.ip, a.netmask)),
+            if_addrs::IfAddr::V6(_) => None,
+        })
+        .collect()
+}
+
+/// Where a search goes. The all-networks broadcast alone isn't enough: with
+/// a VPN up (Mullvad, for one), the system sends it down the tunnel, where
+/// no server hears it. Each local network's own broadcast address stays on
+/// that network, and so does asking the server where it was last time.
+fn discovery_targets(networks: &[(Ipv4Addr, Ipv4Addr)], known: &[IpAddr]) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    let all = std::iter::once(IpAddr::V4(Ipv4Addr::BROADCAST))
+        .chain(networks.iter().filter_map(|&(ip, mask)| broadcast_of(ip, mask)).map(IpAddr::V4))
+        .chain(known.iter().copied().filter(|ip| ip.is_ipv4() && !ip.is_unspecified()));
+    for ip in all {
+        let target = SocketAddr::new(ip, DISCOVERY_PORT);
+        if out.len() < 32 && !out.contains(&target) {
+            out.push(target);
+        }
+    }
+    out
+}
+
+/// Client side: ask every local network (and `known`: where the server was
+/// last seen) and collect replies for `wait`.
+pub fn discover(wait: Duration, known: &[IpAddr]) -> Vec<Discovered> {
     let mut found: Vec<Discovered> = Vec::new();
     let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)) else { return found };
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
-    let _ = sock.send_to(DISCOVER_MAGIC, ("255.255.255.255", DISCOVERY_PORT));
+    let targets = discovery_targets(&local_networks(), known);
+    log::trace!("discovery: asking {targets:?}");
+    let ask = || {
+        for t in &targets {
+            let _ = sock.send_to(DISCOVER_MAGIC, t);
+        }
+    };
+    ask();
     let start = Instant::now();
     let mut buf = [0u8; 2048];
     let mut resent = false;
     while start.elapsed() < wait {
         if !resent && start.elapsed() > wait / 2 {
-            let _ = sock.send_to(DISCOVER_MAGIC, ("255.255.255.255", DISCOVERY_PORT));
+            ask();
             resent = true;
         }
         if let Ok((n, src)) = sock.recv_from(&mut buf) {
@@ -330,6 +377,57 @@ mod tests {
     use super::*;
     use crate::proto::{ToClient, ToServer};
     use std::net::TcpListener;
+
+    #[test]
+    fn broadcast_address_of_a_network() {
+        let ip = Ipv4Addr::new(192, 168, 1, 184);
+        assert_eq!(broadcast_of(ip, Ipv4Addr::new(255, 255, 255, 0)), Some(Ipv4Addr::new(192, 168, 1, 255)));
+        assert_eq!(broadcast_of(Ipv4Addr::new(10, 1, 2, 3), Ipv4Addr::new(255, 0, 0, 0)), Some(Ipv4Addr::new(10, 255, 255, 255)));
+        // Tunnels: no neighbours to ask.
+        assert_eq!(broadcast_of(ip, Ipv4Addr::new(255, 255, 255, 255)), None);
+        assert_eq!(broadcast_of(ip, Ipv4Addr::new(255, 255, 255, 254)), None);
+    }
+
+    #[test]
+    fn a_search_asks_each_local_network_and_the_last_known_server() {
+        let lan = (Ipv4Addr::new(192, 168, 1, 184), Ipv4Addr::new(255, 255, 255, 0));
+        let docker = (Ipv4Addr::new(172, 17, 0, 1), Ipv4Addr::new(255, 255, 0, 0));
+        let tunnel = (Ipv4Addr::new(10, 163, 223, 243), Ipv4Addr::new(255, 255, 255, 255));
+        let known: Vec<IpAddr> = vec!["192.168.1.134".parse().unwrap()];
+        let t = discovery_targets(&[lan, docker, tunnel, lan], &known);
+        let at = |s: &str| SocketAddr::new(s.parse().unwrap(), DISCOVERY_PORT);
+        assert_eq!(t, vec![at("255.255.255.255"), at("192.168.1.255"), at("172.17.255.255"), at("192.168.1.134")]);
+    }
+
+    #[test]
+    fn a_search_with_nothing_known_still_broadcasts() {
+        let t = discovery_targets(&[], &["0.0.0.0".parse().unwrap(), "::1".parse().unwrap()]);
+        assert_eq!(t, vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), DISCOVERY_PORT)]);
+    }
+
+    /// End to end on this machine: a responder answers a search sent straight
+    /// to its address (the way a client asks where the server was last seen).
+    #[test]
+    fn discovery_answers_a_search_sent_to_a_known_address() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let info = Announce { name: "test-server".into(), port: 24800, key: "ab".repeat(32) };
+        let responder = {
+            let (stop, info) = (stop.clone(), info.clone());
+            std::thread::spawn(move || run_discovery_responder(stop, info))
+        };
+        // The responder may need a moment to bind (or the port may be taken
+        // by a real Edgehop on this machine, which answers just the same).
+        let mut found = Vec::new();
+        for _ in 0..10 {
+            found = discover(Duration::from_millis(300), &["127.0.0.1".parse().unwrap()]);
+            if !found.is_empty() {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = responder.join();
+        assert!(found.iter().any(|d| d.addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)), "found: {found:?}");
+    }
 
     #[test]
     fn handshake_pairing_code_and_large_messages() {

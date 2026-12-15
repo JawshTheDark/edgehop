@@ -52,6 +52,9 @@ pub struct Config {
     /// Empty = find the server automatically.
     pub server_address: String,
     pub trusted_server: Option<Peer>,
+    /// Client: the IP address the paired server was last reached at. Searches
+    /// ask there too, which still works when a VPN swallows broadcasts.
+    pub last_server_address: Option<String>,
     pub screen_override: Option<(i32, i32)>,
     /// Mac: Ctrl from the server's keyboard acts as Command (Ctrl+C copies).
     pub ctrl_is_command: bool,
@@ -91,6 +94,7 @@ impl Default for Config {
             edge_resistance: 80,
             server_address: String::new(),
             trusted_server: None,
+            last_server_address: None,
             screen_override: None,
             ctrl_is_command: cfg!(target_os = "macos"),
             game_mode_auto: true,

@@ -315,7 +315,15 @@ fn session(
         if lk(&app.discovered).is_empty() {
             app.set_status("Searching for a server on your network…", false);
         }
-        let found = net::discover(Duration::from_millis(1500));
+        // Where the paired server was last time: asked directly as well.
+        let known: Vec<std::net::IpAddr> = cfg
+            .trusted_server
+            .as_ref()
+            .and(cfg.last_server_address.as_deref())
+            .and_then(|a| a.parse().ok())
+            .into_iter()
+            .collect();
+        let found = net::discover(Duration::from_millis(1500), &known);
         log::debug!(
             "discovery: {}",
             if found.is_empty() {
@@ -509,6 +517,10 @@ fn session(
                     let (n2, k) = (n.clone(), remote_key.clone());
                     app.update_config(|c| c.trusted_server = Some(crate::config::Peer { name: n2, key: k }));
                     log::info!("paired with server {n} (code {code})");
+                }
+                let ip = addr.ip().to_string();
+                if app.cfg().last_server_address.as_deref() != Some(ip.as_str()) {
+                    app.update_config(|c| c.last_server_address = Some(ip));
                 }
                 rx.set_read_timeout(Some(Duration::from_secs(12)))?;
                 live.connected.store(true, Ordering::Relaxed);

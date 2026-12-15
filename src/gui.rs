@@ -1018,7 +1018,10 @@ impl Gui {
                     ui.label(RichText::new(format!("Paired with {} · key {}", t.name, net::fingerprint(&t.key))).small().color(p.muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Forget server").clicked() {
-                            self.app.update_config(|c| c.trusted_server = None);
+                            self.app.update_config(|c| {
+                                c.trusted_server = None;
+                                c.last_server_address = None;
+                            });
                             *lk(&self.app.key_mismatch) = None;
                             self.restart();
                         }

@@ -3,6 +3,20 @@
 Each release's section below becomes its notes on the
 [Releases page](https://github.com/JawshTheDark/edgehop/releases).
 
+## [0.6.3] - 2026-11-13
+
+### Finding the server
+- **Works with a VPN on.** With a VPN such as Mullvad connected (and local
+  network sharing allowed), a computer that lost its connection couldn't
+  find the sharing computer again and said *Searching for …* until the VPN
+  was switched off. Linux sends the search's all-networks broadcast down
+  the VPN tunnel, where nothing answers. The search now also goes to each
+  local network's own broadcast address, which stays on that network.
+- **Asks where the server was last time.** A paired computer remembers the
+  sharing computer's address and asks there directly as well, so it finds it
+  even on networks that drop broadcasts. It still checks the answer comes
+  from the computer it paired with. *Forget server* forgets the address too.
+
 ## [0.6.2] - 2026-11-11
 
 ### Updating
