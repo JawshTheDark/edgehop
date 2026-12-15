@@ -363,6 +363,11 @@ fn resolve(addr: &str) -> io::Result<SocketAddr> {
         .ok_or_else(|| io::Error::other(format!("can't resolve {a}")))
 }
 
+/// The remembered address: with its port, or without (as first written).
+fn parse_last(a: &str) -> Option<SocketAddr> {
+    a.parse().ok().or_else(|| Some(SocketAddr::new(a.parse().ok()?, net::DEFAULT_PORT)))
+}
+
 /// Returns how long to wait before reconnecting.
 fn session(
     app: &Arc<AppState>,
@@ -378,6 +383,7 @@ fn session(
     let cfg = app.cfg();
 
     // 1. Find the server.
+    let mut guessed = false;
     let addr = if !cfg.server_address.trim().is_empty() {
         app.set_status(format!("Connecting to {}…", cfg.server_address.trim()), false);
         resolve(&cfg.server_address)?
@@ -386,14 +392,10 @@ fn session(
             app.set_status("Searching for a server on your network…", false);
         }
         // Where the paired server was last time: asked directly as well.
-        let known: Vec<std::net::IpAddr> = cfg
-            .trusted_server
-            .as_ref()
-            .and(cfg.last_server_address.as_deref())
-            .and_then(|a| a.parse().ok())
-            .into_iter()
-            .collect();
-        let found = net::discover(Duration::from_millis(1500), &known);
+        let last = cfg.trusted_server.as_ref().and(cfg.last_server_address.as_deref()).and_then(parse_last);
+        let known: Vec<std::net::IpAddr> = last.iter().map(|a| a.ip()).collect();
+        let wanted = cfg.trusted_server.as_ref().map(|t| t.key.as_str());
+        let found = net::discover(Duration::from_millis(1500), &known, wanted);
         log::debug!(
             "discovery: {}",
             if found.is_empty() {
@@ -409,8 +411,12 @@ fn session(
             None if found.len() == 1 => found.first(),
             None => None,
         };
-        match pick {
-            Some(d) => d.addr,
+        // Nobody answers searches (something blocks them), but it may be
+        // where it was: its key is checked below either way.
+        let there = last.filter(|a| pick.is_none() && TcpStream::connect_timeout(a, Duration::from_millis(1200)).is_ok());
+        guessed = there.is_some();
+        match pick.map(|d| d.addr).or(there) {
+            Some(addr) => addr,
             None => {
                 let msg = match (&cfg.trusted_server, found.len()) {
                     (Some(t), _) => format!("Searching for {}… (or enter its address)", t.name),
@@ -434,6 +440,11 @@ fn session(
     let net::Handshaked { mut tx, rx, remote_key, code } = net::connect_handshake(stream, &cfg.private_key_bytes())?;
 
     if let Some(t) = &cfg.trusted_server {
+        if t.key != remote_key && guessed {
+            // Another computer has that address now. Nothing wrong with ours.
+            app.set_status(format!("Searching for {}… (or enter its address)", t.name), false);
+            return Ok(Duration::from_secs(5));
+        }
         if t.key != remote_key {
             *lk(&app.key_mismatch) = Some(net::fingerprint(&remote_key));
             app.set_status(
@@ -618,9 +629,9 @@ fn session(
                     app.update_config(|c| c.trusted_server = Some(crate::config::Peer { name: n2, key: k }));
                     log::info!("paired with server {n} (code {code})");
                 }
-                let ip = addr.ip().to_string();
-                if app.cfg().last_server_address.as_deref() != Some(ip.as_str()) {
-                    app.update_config(|c| c.last_server_address = Some(ip));
+                let at = addr.to_string();
+                if app.cfg().last_server_address.as_deref() != Some(at.as_str()) {
+                    app.update_config(|c| c.last_server_address = Some(at));
                 }
                 patience = GONE_AFTER;
                 live.connected.store(true, Ordering::Relaxed);
@@ -718,10 +729,7 @@ fn session(
                 return Ok(Duration::from_secs(30));
             }
             ToClient::SetLogLevel { level } => {
-                if level != crate::state::log_level_name() {
-                    crate::state::set_log_level(&level);
-                    app.update_config(|c| c.log_level = level);
-                }
+                crate::state::set_log_level(&level);
             }
             ToClient::GetLogs => {
                 let out2 = out.clone();
@@ -900,6 +908,13 @@ fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_addresses_with_and_without_a_port() {
+        assert_eq!(parse_last("192.168.1.2").unwrap().to_string(), "192.168.1.2:24800");
+        assert_eq!(parse_last("192.168.1.2:24900").unwrap().port(), 24900);
+        assert!(parse_last("nonsense").is_none());
+    }
 
     #[test]
     fn a_silent_server_means_letting_go_of_keys_that_repeat() {

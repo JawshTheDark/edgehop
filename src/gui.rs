@@ -272,6 +272,8 @@ struct Gui {
     addr_edit: String,
     message: Option<String>,
     start_minimized: bool,
+    start_hidden: bool,
+    frames: u8,
     dragging: Option<ScreenPos>,
     confirm_forget: Option<String>,
     log_filter: log::Level,
@@ -343,6 +345,8 @@ impl Gui {
             addr_edit: cfg.server_address.clone(),
             message: None,
             start_minimized: minimized && !HIDE_TO_TRAY,
+            start_hidden: minimized && HIDE_TO_TRAY,
+            frames: 0,
             dragging: None,
             confirm_forget: None,
             log_filter: log::Level::Info,
@@ -389,6 +393,14 @@ impl eframe::App for Gui {
             self.start_minimized = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
+        // Windows: the library shows the window after its first frame, however
+        // it was asked to start.
+        if self.start_hidden && self.frames < 3 {
+            self.frames += 1;
+            if self.tray.is_some() {
+                platform::hide_window(ctx);
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -403,6 +415,7 @@ impl eframe::App for Gui {
             self.tab = Self::tabs_for(cfg.role)[0].0;
         }
         self.header(ctx, &cfg);
+        self.problem_line(ctx);
         self.pairing_dialog(ctx);
 
         egui::CentralPanel::default()
@@ -454,6 +467,7 @@ impl Gui {
                     let running = self.app.is_running();
                     let ok = *lk(&self.app.connected_ok);
                     let (color, label) = match (running, ok, cfg.role) {
+                        (false, _, _) if lk(&self.app.alert).is_some() => (WARN, "Can't share yet".to_string()),
                         (false, _, _) => (IDLE, "Stopped".to_string()),
                         (true, true, Role::Server) => {
                             let n = lk(&self.app.connected).len();
@@ -512,6 +526,27 @@ impl Gui {
                     }
                 });
                 ui.add_space(2.0);
+            });
+    }
+
+    /// What's wrong, if anything, on either kind of computer: across the top,
+    /// where it can't be missed.
+    fn problem_line(&self, ctx: &egui::Context) {
+        let alert = lk(&self.app.alert).clone().filter(|(_, at)| !self.app.is_running() || at.elapsed() < Duration::from_secs(900));
+        let Some((text, _)) = alert else { return };
+        let p = palette(ctx.style().visuals.dark_mode);
+        egui::TopBottomPanel::top("problem")
+            .frame(egui::Frame::new().fill(p.canvas).stroke(Stroke::new(1.0_f32, WARN)).inner_margin(Margin::symmetric(20, 8)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    dot(ui, WARN, 4.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            *lk(&self.app.alert) = None;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(&text).wrap()));
+                    });
+                });
             });
     }
 
@@ -999,6 +1034,22 @@ impl Gui {
         self.login_service.and_then(|(_, s)| s)
     }
 
+    /// The Wi-Fi network that keeps the login screen out of reach, looked up
+    /// off this thread now and then.
+    #[cfg(target_os = "linux")]
+    fn wifi_note(&self) -> Option<String> {
+        static FOUND: std::sync::Mutex<(Option<std::time::Instant>, Option<String>)> = std::sync::Mutex::new((None, None));
+        let mut f = lk(&FOUND);
+        if f.0.map_or(true, |at| at.elapsed() > Duration::from_secs(10)) {
+            f.0 = Some(std::time::Instant::now());
+            std::thread::spawn(|| {
+                let found = platform::wifi_waits_for_sign_in();
+                lk(&FOUND).1 = found;
+            });
+        }
+        f.1.clone()
+    }
+
     fn connection_tab(&mut self, ui: &mut egui::Ui, cfg: &Config) {
         let p = palette(ui.visuals().dark_mode);
         let status = lk(&self.app.status).clone();
@@ -1363,6 +1414,18 @@ impl Gui {
                                 }
                             },
                         );
+                        if let (Some(true), Some(wifi)) = (state, self.wifi_note()) {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(format!("This can't work yet: the Wi-Fi network “{wifi}” only connects after you sign in.")).color(WARN));
+                            ui.label(
+                                RichText::new(
+                                    "In System Settings → Wi-Fi & Networking, choose that network. Under General \
+                                     configuration tick “All users may connect to this network”; under Wi-Fi Security \
+                                     enter the password again with “Store password for all users”. Then restart.",
+                                )
+                                .small(),
+                            );
+                        }
                     });
                     ui.add_space(10.0);
                 }
@@ -1590,7 +1653,7 @@ impl Gui {
                         }
                     },
                 );
-                row(ui, "Include every input event", "Very detailed (trace level). Only for mouse or keyboard problems.", |ui| {
+                row(ui, "Include every input event", "Very detailed. Notes that a key was pressed, never which letter. Detailed logs switch off after an hour.", |ui| {
                     let mut on = level == "trace";
                     if toggle(ui, &mut on).changed() {
                         self.app.set_log_level_everywhere(if on { "trace" } else { "debug" });

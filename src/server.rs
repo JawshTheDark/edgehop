@@ -1232,11 +1232,20 @@ impl ServerEngine {
                 loop {
                     match TcpListener::bind(("0.0.0.0", cfg.port)) {
                         Ok(l) => break l,
-                        Err(_) if tries < 20 => {
+                        Err(_) if tries < 8 => {
                             tries += 1;
                             thread::sleep(Duration::from_millis(250));
                         }
-                        Err(e) => return Err(format!("Can't listen on port {}: {e}", cfg.port)),
+                        Err(e) => {
+                            return Err(match crate::platform::port_owner(cfg.port) {
+                                Some(who) => format!(
+                                    "{who} is using port {}, which Edgehop needs (other keyboard-sharing programs use the \
+                                     same one). Close it, and Edgehop starts sharing by itself",
+                                    cfg.port
+                                ),
+                                None => format!("Can't listen on port {}: {e}. Trying again every few seconds", cfg.port),
+                            })
+                        }
                     }
                 }
             };

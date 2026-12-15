@@ -323,9 +323,12 @@ fn local_networks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
 /// that network, and so does asking the server where it was last time.
 fn discovery_targets(networks: &[(Ipv4Addr, Ipv4Addr)], known: &[IpAddr]) -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = Vec::new();
-    let all = std::iter::once(IpAddr::V4(Ipv4Addr::BROADCAST))
-        .chain(networks.iter().filter_map(|&(ip, mask)| broadcast_of(ip, mask)).map(IpAddr::V4))
-        .chain(known.iter().copied().filter(|ip| ip.is_ipv4() && !ip.is_unspecified()));
+    let all = known
+        .iter()
+        .copied()
+        .filter(|ip| ip.is_ipv4() && !ip.is_unspecified())
+        .chain(std::iter::once(IpAddr::V4(Ipv4Addr::BROADCAST)))
+        .chain(networks.iter().filter_map(|&(ip, mask)| broadcast_of(ip, mask)).map(IpAddr::V4));
     for ip in all {
         let target = SocketAddr::new(ip, DISCOVERY_PORT);
         if out.len() < 32 && !out.contains(&target) {
@@ -336,8 +339,9 @@ fn discovery_targets(networks: &[(Ipv4Addr, Ipv4Addr)], known: &[IpAddr]) -> Vec
 }
 
 /// Client side: ask every local network (and `known`: where the server was
-/// last seen) and collect replies for `wait`.
-pub fn discover(wait: Duration, known: &[IpAddr]) -> Vec<Discovered> {
+/// last seen) and collect replies for `wait`, or until the server with the
+/// key `wanted` has answered.
+pub fn discover(wait: Duration, known: &[IpAddr], wanted: Option<&str>) -> Vec<Discovered> {
     let mut found: Vec<Discovered> = Vec::new();
     let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)) else { return found };
     let _ = sock.set_broadcast(true);
@@ -364,7 +368,11 @@ pub fn discover(wait: Duration, known: &[IpAddr]) -> Vec<Discovered> {
                 // Per key *and* address: an impostor announcing the real
                 // server's key from its own address must not hide the real one.
                 if found.len() < 32 && !found.iter().any(|d| d.info.key == info.key && d.addr == addr) {
+                    let this_one = wanted == Some(info.key.as_str());
                     found.push(Discovered { addr, info });
+                    if this_one {
+                        break;
+                    }
                 }
             }
         }
@@ -396,7 +404,7 @@ mod tests {
         let known: Vec<IpAddr> = vec!["192.168.1.134".parse().unwrap()];
         let t = discovery_targets(&[lan, docker, tunnel, lan], &known);
         let at = |s: &str| SocketAddr::new(s.parse().unwrap(), DISCOVERY_PORT);
-        assert_eq!(t, vec![at("255.255.255.255"), at("192.168.1.255"), at("172.17.255.255"), at("192.168.1.134")]);
+        assert_eq!(t, vec![at("192.168.1.134"), at("255.255.255.255"), at("192.168.1.255"), at("172.17.255.255")]);
     }
 
     #[test]
@@ -419,7 +427,7 @@ mod tests {
         // by a real Edgehop on this machine, which answers just the same).
         let mut found = Vec::new();
         for _ in 0..10 {
-            found = discover(Duration::from_millis(300), &["127.0.0.1".parse().unwrap()]);
+            found = discover(Duration::from_millis(300), &["127.0.0.1".parse().unwrap()], None);
             if !found.is_empty() {
                 break;
             }

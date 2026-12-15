@@ -299,6 +299,17 @@ fn run_windows(app: &std::sync::Arc<state::AppState>, minimized: bool) {
     if !platform::CLOSE_TO_TRAY {
         if let Err(e) = gui::run(app.clone(), minimized) {
             log::error!("the window failed: {e}");
+            // Sharing doesn't need it. Try once more from the start, then
+            // carry on without.
+            if std::env::var_os("EDGEHOP_WINDOW_FAILED").is_none() {
+                std::env::set_var("EDGEHOP_WINDOW_FAILED", "1");
+                app.stop_engine();
+                recovery::restart_self("the window failed");
+            }
+            app.problem("Edgehop's window couldn't be opened. Sharing goes on without it");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
         }
         return;
     }

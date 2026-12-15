@@ -139,6 +139,8 @@ mod leftovers {
             for id in 0..64 {
                 let mut icon = IconId { size: 976, hwnd, id, rest: [0; 240] };
                 if unsafe { Shell_NotifyIconW(NIM_DELETE, &mut icon) } != 0 {
+                    log::debug!("took the tray icon away");
+                    crate::state::flush_logs();
                     break;
                 }
             }

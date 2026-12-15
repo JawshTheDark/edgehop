@@ -943,6 +943,7 @@ fn notify_now(title: &str, body: &str) -> Result<(), String> {
     }
     #[link(name = "shell32")]
     extern "system" {
+        #[allow(clashing_extern_declarations)] // tray.rs needs fewer of its fields
         fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconData) -> i32;
     }
     #[link(name = "user32")]

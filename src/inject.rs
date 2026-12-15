@@ -367,8 +367,8 @@ pub mod linux {
     /// Logical desktop size. Only used to scale motion, so an estimate is fine.
     fn detect_screen() -> (i32, i32) {
         // KDE Plasma (Wayland or X11): logical geometry of every output, after scaling.
-        if let Ok(out) = std::process::Command::new("kscreen-doctor").arg("-o").output() {
-            let s = String::from_utf8_lossy(&out.stdout);
+        let desktop = crate::platform::has_desktop();
+        if let Some(s) = desktop.then(|| crate::platform::ask("kscreen-doctor", &["-o"])).flatten() {
             let (mut w, mut h) = (0i32, 0i32);
             for line in s.lines() {
                 // "\tGeometry: 0,0 1520x1014" (may contain ANSI color codes)
@@ -401,8 +401,7 @@ pub mod linux {
                 return (w, h);
             }
         }
-        if let Ok(out) = std::process::Command::new("xrandr").arg("--current").output() {
-            let s = String::from_utf8_lossy(&out.stdout);
+        if let Some(s) = desktop.then(|| crate::platform::ask("xrandr", &["--current"])).flatten() {
             // "Screen 0: minimum 16 x 16, current 2736 x 1824, maximum ..."
             if let Some(cur) = s.split("current ").nth(1) {
                 let mut it = cur.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty());

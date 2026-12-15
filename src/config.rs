@@ -36,7 +36,7 @@ pub struct Config {
     pub transfer_conns: u8,
     /// Files copied to the clipboard are pulled automatically up to this size.
     pub clipboard_files_max_gb: u32,
-    /// "info" normally; "debug" or "trace" when diagnosing a problem.
+    /// "info" (or less). More detail is for one run at a time: see Activity.
     pub log_level: String,
 
     // --- server ---
@@ -52,7 +52,7 @@ pub struct Config {
     /// Empty = find the server automatically.
     pub server_address: String,
     pub trusted_server: Option<Peer>,
-    /// Client: the IP address the paired server was last reached at. Searches
+    /// Client: the address the paired server was last reached at. Searches
     /// ask there too, which still works when a VPN swallows broadcasts.
     pub last_server_address: Option<String>,
     pub screen_override: Option<(i32, i32)>,
@@ -152,7 +152,17 @@ impl Config {
         // every pairing.
         let read_only = READ_ONLY.load(std::sync::atomic::Ordering::Relaxed);
         let mut dirty = false;
-        let mut cfg: Config = match std::fs::read(&path) {
+        // Another program can be holding the file for a moment (a backup, an
+        // antivirus scan): that's no reason to start over with no pairings.
+        let mut read = std::fs::read(&path);
+        for _ in 0..10 {
+            if !matches!(&read, Err(e) if e.kind() != std::io::ErrorKind::NotFound) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            read = std::fs::read(&path);
+        }
+        let mut cfg: Config = match read {
             Ok(b) => match serde_json::from_slice(&b) {
                 Ok(c) => c,
                 Err(e) => {
@@ -177,6 +187,11 @@ impl Config {
         }
         if cfg.name.trim().is_empty() {
             cfg.name = Config::default().name;
+            dirty = true;
+        }
+        // Detailed logging used to be remembered, and stayed on for months.
+        if matches!(cfg.log_level.as_str(), "debug" | "trace") {
+            cfg.log_level = "info".into();
             dirty = true;
         }
         if dirty {

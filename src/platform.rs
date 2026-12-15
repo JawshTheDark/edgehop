@@ -57,7 +57,11 @@ pub fn single_instance(restarting: bool) -> Option<InstanceGuard> {
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_ABANDONED: u32 = 0x80;
     unsafe {
-        let name = wide("Local\\Edgehop.Running");
+        // One per settings file: a copy with its own (a test) is another Edgehop.
+        let own = std::env::var_os("EDGEHOP_CONFIG")
+            .map(|p| format!(".{}", p.to_string_lossy().replace(['\\', '/', ':'], "_")))
+            .unwrap_or_default();
+        let name = wide(&format!("Local\\Edgehop.Running{own}"));
         let mutex = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
         if mutex.is_null() {
             return Some(InstanceGuard { _mutex: mutex }); // can't tell: run
@@ -190,9 +194,7 @@ pub fn show_window(app: &AppState) {
     #[cfg(windows)]
     unsafe {
         use crate::win32::*;
-        let title = wide(WINDOW_TITLE);
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !hwnd.is_null() {
+        if let Some(hwnd) = own_window(WINDOW_TITLE) {
             ShowWindow(hwnd, SW_SHOW);
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
@@ -232,9 +234,7 @@ pub fn hide_window(ctx: &egui::Context) {
         #[cfg(windows)]
         unsafe {
             use crate::win32::*;
-            let title = wide(WINDOW_TITLE);
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if !hwnd.is_null() {
+            if let Some(hwnd) = own_window(WINDOW_TITLE) {
                 ShowWindow(hwnd, SW_HIDE);
             }
         }
@@ -409,14 +409,17 @@ fn strip_ansi(line: &str) -> String {
 /// Monitors in desktop (logical) coordinates: KDE's kscreen-doctor, else xrandr.
 #[cfg(target_os = "linux")]
 fn linux_monitors() -> Vec<crate::layout::Monitor> {
-    if let Ok(out) = std::process::Command::new("kscreen-doctor").arg("-o").output() {
-        let v = parse_kscreen(&String::from_utf8_lossy(&out.stdout));
+    if !has_desktop() {
+        return Vec::new();
+    }
+    if let Some(out) = ask("kscreen-doctor", &["-o"]) {
+        let v = parse_kscreen(&out);
         if !v.is_empty() {
             return v;
         }
     }
-    if let Ok(out) = std::process::Command::new("xrandr").arg("--current").output() {
-        return parse_xrandr(&String::from_utf8_lossy(&out.stdout));
+    if let Some(out) = ask("xrandr", &["--current"]) {
+        return parse_xrandr(&out);
     }
     Vec::new()
 }
@@ -524,6 +527,84 @@ fn explorer_folder(hwnd: isize) -> Option<std::path::PathBuf> {
         .ok()?;
     let path = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     path.is_dir().then_some(path)
+}
+
+/// Which program is listening on this TCP port (Windows).
+pub fn port_owner(port: u16) -> Option<String> {
+    #[cfg(windows)]
+    return crate::win32::port_owner(port);
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        None
+    }
+}
+
+/// What a helper program prints, if it's done within three seconds.
+#[cfg(target_os = "linux")]
+pub fn ask(program: &str, args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = out.read_to_end(&mut s);
+        let _ = tx.send(s);
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(3));
+    if got.is_err() {
+        log::warn!("{program} didn't answer within 3 s; gave up on it");
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    got.ok().map(|s| String::from_utf8_lossy(&s).into_owned())
+}
+
+/// Is there a desktop to ask? Not for the login-screen service: the desktop's
+/// own tools only crash there.
+#[cfg(target_os = "linux")]
+pub fn has_desktop() -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+}
+
+/// The Wi-Fi network this computer is on, if it only connects once its user
+/// has signed in (the password is kept for that user alone). The login
+/// screen then has no network, and can't be reached from another computer.
+#[cfg(target_os = "linux")]
+pub fn wifi_waits_for_sign_in() -> Option<String> {
+    let active = ask("nmcli", &["-t", "-f", "UUID,TYPE,NAME", "connection", "show", "--active"])?;
+    let wifi = active.lines().find(|l| l.contains(":802-11-wireless:"))?;
+    let mut part = wifi.splitn(3, ':');
+    let (uuid, name) = (part.next()?, part.nth(1)?.replace("\\:", ":"));
+    let about = ask("nmcli", &["-t", "-f", "connection.permissions,802-11-wireless-security.psk-flags", "connection", "show", uuid])?;
+    waits_for_sign_in(&about).then_some(name)
+}
+
+#[cfg(target_os = "linux")]
+fn waits_for_sign_in(about: &str) -> bool {
+    about.lines().any(|l| match l.split_once(':') {
+        Some(("connection.permissions", who)) => !who.trim().is_empty(),
+        Some(("802-11-wireless-security.psk-flags", f)) => f.trim().starts_with(|c: char| matches!(c, '1'..='3')),
+        _ => false,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod wifi_tests {
+    #[test]
+    fn knows_a_network_that_waits_for_sign_in() {
+        let w = super::waits_for_sign_in;
+        assert!(w("connection.permissions:user\\:me\n802-11-wireless-security.psk-flags:1 (agent-owned)\n"));
+        assert!(w("connection.permissions:\n802-11-wireless-security.psk-flags:1\n"));
+        assert!(!w("connection.permissions:\n802-11-wireless-security.psk-flags:0 (none)\n"));
+        assert!(!w("connection.permissions:\n"));
+    }
 }
 
 /// Leave, now. Not through exit(): on Linux that runs the graphics driver's
