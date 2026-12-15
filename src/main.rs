@@ -103,12 +103,23 @@ fn main() {
         }
     }
     // Where Edgehop keeps things, and whether it can write its log (diagnostics).
+    // Each says where it really is when Windows keeps it somewhere else: a
+    // copy started from inside a packaged app has its own (see platform.rs).
     if args.iter().any(|a| a == "--paths") {
         let log = state::log_path();
-        println!("settings: {}", config::Config::path().display());
+        let settings = config::Config::path();
+        println!("settings: {}", settings.display());
+        if let Some(real) = platform::where_really(&settings) {
+            println!("  note: {}", platform::redirect_note("settings file", &settings, &real));
+        }
         println!("log:      {}", log.display());
         match std::fs::OpenOptions::new().create(true).append(true).open(&log) {
-            Ok(_) => println!("log opens for writing: yes"),
+            Ok(f) => {
+                println!("log opens for writing: yes");
+                if let Some(real) = platform::redirected(&log, &f) {
+                    println!("  note: {}", platform::redirect_note("log", &log, &real));
+                }
+            }
             Err(e) => println!("log opens for writing: no ({e})"),
         }
         println!("working directory: {}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default());
@@ -175,6 +186,16 @@ fn main() {
         std::env::consts::OS,
         config::Config::path().display()
     );
+    // Started from inside a packaged app, this copy's log and settings aren't
+    // the ones the Edgehop started at sign-in uses, though they have the
+    // same names: say so first thing, where whoever reads this log looks.
+    for (packaged, note) in platform::redirect_notes() {
+        if packaged {
+            log::warn!("{note}");
+        } else {
+            log::info!("{note}");
+        }
+    }
     {
         let c = app.cfg();
         log::info!(
