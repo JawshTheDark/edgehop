@@ -21,7 +21,11 @@ function WaitForStart($before, $seconds) {
 
 Write-Host "== Installing $($setup.Name) silently (desktop icon, start at sign-in)"
 $startsBefore = Starts
-$p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS="desktopicon,autostart"' -Wait -PassThru
+$p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS="desktopicon,autostart"' -PassThru
+# Not -Wait: that also waits for everything the installer started, so for as
+# long as Edgehop runs.
+$null = $p.Handle # or there's no exit code to read later
+if (-not $p.WaitForExit(180000)) { throw 'The installer was still running after 3 minutes' }
 Check "installer exit code 0 (was $($p.ExitCode))" ($p.ExitCode -eq 0)
 Check 'edgehop.exe installed' (Test-Path $exe)
 Check 'edgehop.exe has the Edgehop icon and version' ((Get-Item $exe).VersionInfo.ProductName -eq 'Edgehop')
@@ -45,6 +49,15 @@ Write-Host "info  Edgehop running after a silent install: $([bool]$running)"
 # to go on when something goes wrong.
 WaitForStart $startsBefore 30
 Check "the Edgehop the installer started wrote its start to edgehop.log (new starts: $((Starts) - $startsBefore))" ((Starts) -gt $startsBefore)
+# With no window there's no tray icon either: it must not stay, out of sight
+# and with no way to quit it.
+if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'the window failed' -Quiet)) {
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Process edgehop -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+    Check "Edgehop quits when its window can't be opened" ($null -eq (Get-Process edgehop -ErrorAction SilentlyContinue))
+} else {
+    Write-Host "info  the window opened here: not checked that Edgehop quits when it can't"
+}
 # At sign-in, Task Scheduler starts it (only where the task can run: it
 # needs a signed-in desktop session, so this is for information).
 if (-not (Get-Process edgehop -ErrorAction SilentlyContinue)) {
