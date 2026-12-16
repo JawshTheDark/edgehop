@@ -46,6 +46,7 @@ jobs:
           Copy-Item target/release/edgehop.exe "dist/edgehop-$env:TAG-windows-x64.exe"
       - name: Installer
         if: hashFiles('packaging/windows/edgehop.iss') != ''
+        timeout-minutes: 15
         shell: pwsh
         run: |
           ./packaging/windows/build-installer.ps1

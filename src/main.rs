@@ -292,31 +292,40 @@ fn quit_on_signals(app: std::sync::Arc<state::AppState>) {
     });
 }
 
+/// The window failed. If it had been working, the desktop or the graphics
+/// driver went away, and only a new process gets another window: start one.
+/// Failing this soon, it can't be opened on this computer at all (no OpenGL,
+/// say), and a fresh start would fail the same way, over and over: returns.
+fn window_failed(app: &std::sync::Arc<state::AppState>, error: &eframe::Error, since: std::time::Instant) {
+    log::error!("the window failed: {error}");
+    if since.elapsed() >= std::time::Duration::from_secs(60) {
+        app.stop_engine();
+        recovery::restart_self("the window failed");
+    }
+}
+
+/// No window and no tray icon: staying would leave an Edgehop nobody can see
+/// or quit. Say why it goes, for long enough to be read.
+fn quit_without_window(app: &std::sync::Arc<state::AppState>) {
+    app.problem("Edgehop can't open its window on this computer, so it's closing. The graphics driver may need an update");
+    std::thread::sleep(std::time::Duration::from_secs(8));
+}
+
 /// Show the window, until Edgehop quits. On Linux the window closes into the
 /// tray and a new one opens from the tray icon (a hidden window doesn't
 /// reliably come back there); with --minimized, it starts in the tray.
 fn run_windows(app: &std::sync::Arc<state::AppState>, minimized: bool) {
+    let start = std::time::Instant::now();
     if !platform::CLOSE_TO_TRAY {
         if let Err(e) = gui::run(app.clone(), minimized) {
-            log::error!("the window failed: {e}");
-            // Sharing doesn't need it. Try once more from the start, then
-            // carry on without.
-            if std::env::var_os("EDGEHOP_WINDOW_FAILED").is_none() {
-                std::env::set_var("EDGEHOP_WINDOW_FAILED", "1");
-                app.stop_engine();
-                recovery::restart_self("the window failed");
-            }
-            app.problem("Edgehop's window couldn't be opened. Sharing goes on without it");
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(3600));
-            }
+            window_failed(app, &e, start);
+            quit_without_window(app); // the tray icon is the window's
         }
         return;
     }
     #[cfg(target_os = "linux")]
     let _tray = tray::create(app.clone());
     // The desktop needs a moment to pick up the tray icon.
-    let start = std::time::Instant::now();
     while minimized && !app.tray_is_shown() && start.elapsed() < std::time::Duration::from_secs(5) {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -328,11 +337,12 @@ fn run_windows(app: &std::sync::Arc<state::AppState>, minimized: bool) {
         if open {
             // No tray to come back to: start minimized rather than invisible.
             if let Err(e) = gui::run(app.clone(), minimized && !app.tray_is_shown()) {
-                // Its connection to the desktop is gone for good (the desktop
-                // restarted, say): only a new process gets another.
-                log::error!("the window failed: {e}");
-                app.stop_engine();
-                recovery::restart_self("the window failed");
+                window_failed(app, &e, start);
+                if !app.tray_is_shown() {
+                    quit_without_window(app);
+                    return;
+                }
+                app.problem("Edgehop's window couldn't be opened. Edgehop keeps running in the tray");
             }
         }
         // Closed only to open anew, in front of everything else?

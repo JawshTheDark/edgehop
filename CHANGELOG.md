@@ -44,6 +44,8 @@ Each release's section below becomes its notes on the
   use the same one), Edgehop names it and starts sharing once it's closed.
 - Settings → Login screen says when this computer's Wi-Fi only connects after
   you sign in, which keeps the login screen out of reach, and what to change.
+- If Edgehop's window can't be opened at all (a graphics driver without
+  OpenGL 2.0, say), a notification says so. It used to just quit.
 
 ### Privacy
 - **Logs never hold what you type or copy.** With *Include every input event*
